@@ -6980,7 +6980,11 @@ function initCollaborationWebSocket(docId = "workspace_default", userName = null
   currentDocId = docId;
   const user = userName || (localStorage.getItem("vellakshya_username") || "User_" + Math.random().toString(36).substring(2, 6));
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${protocol}//${window.location.host}/ws/documents/${encodeURIComponent(docId)}?user_id=${encodeURIComponent(user)}&name=${encodeURIComponent(user)}`;
+  const firebaseHosts = ["vellakshya-gcp.web.app", "vellakshya-gcp.firebaseapp.com"];
+  const wsOrigin = firebaseHosts.includes(window.location.hostname)
+    ? "wss://vellakshya-xb7gehmo6q-uc.a.run.app"
+    : `${protocol}//${window.location.host}`;
+  const wsUrl = `${wsOrigin}/ws/documents/${encodeURIComponent(docId)}?user_id=${encodeURIComponent(user)}&name=${encodeURIComponent(user)}`;
 
   try {
     collabSocket = new WebSocket(wsUrl);

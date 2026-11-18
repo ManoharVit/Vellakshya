@@ -2,8 +2,14 @@
   "hosting": {
     "site": "vellakshya-gcp",
     "public": "app/static",
-    "cleanUrls": true,
+    "cleanUrls": false,
+    "redirects": [
+      { "source": "/index", "destination": "/", "type": 301 },
+      { "source": "/index.html", "destination": "/", "type": 301 }
+    ],
     "rewrites": [
+      { "source": "/privacy", "destination": "/privacy.html" },
+      { "source": "/404", "destination": "/404.html" },
       {
         "source": "**",
         "run": {

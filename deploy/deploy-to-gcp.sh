@@ -11,6 +11,11 @@ REGION="us-central1"
 SERVICE_NAME="vellakshya"
 VERSION="2.0.0"
 
+if ! command -v firebase >/dev/null 2>&1; then
+    echo "Firebase CLI is required to deploy Hosting." >&2
+    exit 1
+fi
+
 echo "=== Vellakshya v${VERSION} GCP Cloud Run Deployment ==="
 echo "Target Project: ${PROJECT_ID}"
 echo "Target Region:  ${REGION}"
@@ -56,27 +61,11 @@ gcloud run deploy "${SERVICE_NAME}" \
     --max-instances 4 \
     --concurrency 80 \
     --timeout 300s \
-    --set-env-vars ENVIRONMENT=production,GCP_PROJECT_ID="${PROJECT_ID}",VERSION="${VERSION}"
+    --update-env-vars ENVIRONMENT=production,GCP_PROJECT_ID="${PROJECT_ID}",VERSION="${VERSION}"
 
-# 5. Deploy Isolated Worker Pool (Cloud Run Worker Pools GA - Optional)
-if [ -f "deploy/cloudrun-worker-pool.yaml" ]; then
-    echo "--> Checking Worker Pool deployment..."
-    gcloud beta run worker-pools replace deploy/cloudrun-worker-pool.yaml \
-        --project "${PROJECT_ID}" 2>/dev/null || echo "Worker pool deployment pending worker image build."
-fi
-
-# 6. Deploy OCR GPU Job (Cloud Run GPU GA - Optional)
-if [ -f "deploy/cloudrun-ocr-gpu-job.yaml" ]; then
-    echo "--> Checking OCR GPU Job deployment..."
-    gcloud run jobs replace deploy/cloudrun-ocr-gpu-job.yaml \
-        --project "${PROJECT_ID}" --region "${REGION}" 2>/dev/null || echo "OCR GPU job deployment pending GPU image build."
-fi
-
-# 7. Deploy to Firebase Hosting (Google Global Edge CDN)
-if command -v firebase >/dev/null 2>&1; then
-    echo "--> Deploying Firebase Hosting static assets & CDN proxy..."
-    firebase deploy --only hosting --project "${PROJECT_ID}"
-fi
+# 5. Deploy to Firebase Hosting (Google Global Edge CDN)
+echo "--> Deploying Firebase Hosting static assets & CDN proxy..."
+firebase deploy --only hosting --project "${PROJECT_ID}" --non-interactive
 
 echo ""
 echo "=== Deployment to Google Cloud Platform Completed Successfully! ==="

@@ -180,8 +180,8 @@ const state = {
   history: [],          // [{ blob, file, label, timestamp }]
   historyIndex: -1,     // Current position in history stack
   aiDocumentId: null,   // Active indexed document ID for RAG
-  chatHistory: [],      // [{ role, content, citations, grounding }]
-  isStreamingChat: false,
+  chatDocumentFile: null,
+  isAnswering: false,
 };
 
 // DOM References
@@ -3557,8 +3557,7 @@ function setActivePdf(file) {
     document.title = "Vellakshya - Professional PDF Workstation & Document Intelligence";
   }
 
-  const chatPill = document.getElementById("chatDocPill");
-  if (chatPill) chatPill.textContent = file ? file.name : "No Document Ingested";
+  selectChatPdf(file);
   if (!state.originalPdfFile || state.editCount === 0) {
     state.originalPdfFile = file;
     state.editCount = 0;
@@ -3611,6 +3610,7 @@ function updateActivePdfFromBlob(blob, actionDesc = "edit") {
   const newName = originalName.startsWith("edited_") ? originalName : `edited_${originalName}`;
   const updatedFile = new File([blob], originalName, { type: "application/pdf" });
   state.currentPdfFile = updatedFile;
+  selectChatPdf(updatedFile);
 
   // Push snapshot to history
   pushHistory(blob, updatedFile, actionDesc);
@@ -8176,219 +8176,122 @@ function renderSummarizerTool() {
       <div id="summarizerUploadArea"></div>
       <div id="summarizerFileInfo"></div>
     </div>
-
     <div class="panel-section">
-      <div class="section-label">Summarization Controls</div>
-      
       <div class="form-group">
-        <label class="form-label" for="sumLevel">Summary Level</label>
-        <select class="form-select" id="sumLevel">
-          <option value="executive_summary" selected>Executive Summary (Strategic Goals &amp; Outcomes)</option>
-          <option value="brief_overview">Brief Overview (Concise Synopsis)</option>
-          <option value="section_by_section">Section-by-Section (Page/Topic Breakdown)</option>
-          <option value="key_takeaways">Key Takeaways (High-Impact Bullet Points)</option>
-        </select>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label" for="sumLength">Target Length</label>
+        <label class="form-label" for="sumLength">Report depth</label>
         <select class="form-select" id="sumLength">
-          <option value="short">Short (~2-3 Sentences)</option>
-          <option value="medium" selected>Medium (~5-7 Sentences)</option>
-          <option value="long">Long (~10-15 Sentences / In-Depth)</option>
+          <option value="short">Short (up to 3 quotations)</option>
+          <option value="medium" selected>Medium (up to 6 quotations)</option>
+          <option value="long">Long (up to 10 quotations)</option>
+          <option value="detailed">Detailed (up to 24 quotations)</option>
         </select>
       </div>
-
       <div class="form-group">
-        <label class="form-label" for="sumTone">Tone &amp; Voice</label>
-        <select class="form-select" id="sumTone">
-          <option value="neutral" selected>Neutral Factual</option>
-          <option value="executive">Executive &amp; Strategic</option>
-          <option value="technical">Technical Deep-Dive</option>
-          <option value="simplified">Simplified / Plain Language</option>
-        </select>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label" for="sumFormat">Output Format</label>
-        <select class="form-select" id="sumFormat">
-          <option value="paragraph" selected>Formatted Paragraphs</option>
-          <option value="bullet_points">Bullet Points</option>
-          <option value="table">Tabular Matrix</option>
-          <option value="structured_report">Structured Report (Headers &amp; Outlook)</option>
-        </select>
-      </div>
-
-      <div class="form-group">
-        <label class="form-label" for="sumScope">Page Range / Passage</label>
+        <label class="form-label" for="sumScope">Page range</label>
         <input type="text" class="form-input" id="sumScope" placeholder="all or e.g. 1-2, 4" value="all" />
       </div>
-
-      <div class="form-group">
-        <label style="display: flex; align-items: flex-start; gap: 8px; font-size: 12px; cursor: pointer;">
-          <input type="checkbox" id="sumAllowCloudAi" style="margin-top: 2px;" />
-          <span>
-            <strong>Allow External Cloud AI (F13 Privacy Gate)</strong><br />
-            <span style="font-size: 11px; color: var(--text-muted);">
-              When unchecked, runs strictly in-process with zero network egress.
-            </span>
-          </span>
-        </label>
-      </div>
+      <button class="btn-primary" id="btnRunSummarizer">Generate cited report</button>
     </div>
-
-    <div class="panel-section">
-      <button class="btn-primary" id="btnRunSummarizer" style="width: 100%;">
-        ${getLucideSvg("sparkles", 14)} Generate Smart Summary
-      </button>
-    </div>
-
-    <div id="summarizerResultsContainer" style="display: none; margin-top: 12px;"></div>
+    <div id="summarizerResultsContainer" class="panel-section" aria-live="polite" hidden></div>
   `;
 
+  const results = document.getElementById("summarizerResultsContainer");
+  const button = document.getElementById("btnRunSummarizer");
   renderDocStatusBadge("summarizerFileInfo");
-
   document.getElementById("summarizerUploadArea").appendChild(
     buildDropZone(".pdf", false, (file) => {
       setActivePdf(file);
       renderDocStatusBadge("summarizerFileInfo");
+      results.hidden = true;
     })
   );
 
-  document.getElementById("btnRunSummarizer").addEventListener("click", async () => {
-    const resultsContainer = document.getElementById("summarizerResultsContainer");
-    if (!state.currentPdfFile) {
-      renderErrorSummary(toolConfigPanel, "Please upload a PDF file first to generate a summary.");
+  button.addEventListener("click", async () => {
+    const source = state.currentPdfFile;
+    if (!source) {
+      renderErrorSummary(toolConfigPanel, "Please upload a PDF to generate a report.");
       return;
     }
     clearErrorSummary(toolConfigPanel);
-
-    const level = document.getElementById("sumLevel").value;
-    const length = document.getElementById("sumLength").value;
-    const tone = document.getElementById("sumTone").value;
-    const outputFormat = document.getElementById("sumFormat").value;
-    const pageRange = document.getElementById("sumScope").value.trim() || "all";
-    const allowExternalAi = document.getElementById("sumAllowCloudAi").checked;
-
-    resultsContainer.style.display = "block";
-    resultsContainer.innerHTML = `
-      <div style="padding: 20px; text-align: center; color: var(--text-muted);">
-        <div class="spinner" style="margin: 0 auto 10px;"></div>
-        Synthesizing document summary &amp; extracting structured insights...
-      </div>
-    `;
+    button.disabled = true;
+    results.hidden = false;
+    results.textContent = "Reading and verifying quotations from the PDF…";
 
     try {
-      const formData = new FormData();
-      formData.append("file", state.currentPdfFile);
-      formData.append("level", level);
-      formData.append("length", length);
-      formData.append("tone", tone);
-      formData.append("output_format", outputFormat);
-      formData.append("page_range", pageRange);
-      formData.append("allow_external_ai", allowExternalAi ? "true" : "false");
-
-      const res = await fetch("/api/ai/summarize/file", {
-        method: "POST",
-        body: formData,
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-
-      renderSummarizerResults(resultsContainer, data);
-      showNotification("Summary generated successfully!", "success", 3000);
-    } catch (err) {
-      resultsContainer.innerHTML = `
-        <div class="alert-box error" style="margin-top: 10px;">
-          <strong>Summarization Failed:</strong> ${escapeHtml(err.message || String(err))}
-        </div>
-      `;
+      const fields = new FormData();
+      fields.append("file", source);
+      fields.append("page_range", document.getElementById("sumScope").value);
+      fields.append("depth", document.getElementById("sumLength").value);
+      const report = await requestGroundedPdf("/api/ai/grounded/report", fields);
+      if (state.currentPdfFile !== source) {
+        results.textContent = "The active PDF changed. Generate a new report for this version.";
+        return;
+      }
+      renderGroundedReport(results, report, source);
+    } catch (error) {
+      results.textContent = error.message;
+    } finally {
+      button.disabled = false;
     }
   });
 }
 
-function renderSummarizerResults(container, data) {
-  const insights = data.insights || {};
-  const actionItemsHtml = (insights.action_items || []).map(a => `<li style="margin-bottom: 4px;">${escapeHtml(a)}</li>`).join("");
-  const decisionsHtml = (insights.decisions || []).map(d => `<li style="margin-bottom: 4px;">${escapeHtml(d)}</li>`).join("");
-  const risksHtml = (insights.risks || []).map(r => `<li style="margin-bottom: 4px; color: var(--error);">${escapeHtml(r)}</li>`).join("");
-  const datesHtml = (insights.dates || []).map(dt => `<span class="phrase-tag" style="padding: 2px 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border-color); font-size: 11px;">${escapeHtml(dt)}</span>`).join(" ");
-  const entitiesHtml = (insights.entities || []).map(ent => `<span class="phrase-tag" style="padding: 2px 6px; border-radius: 4px; background: var(--selected-bg); color: var(--selected-text); font-size: 11px;">${escapeHtml(ent)}</span>`).join(" ");
+async function requestGroundedPdf(path, fields) {
+  const response = await fetch(path, { method: "POST", body: fields });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    throw new Error(typeof data?.detail === "string" ? data.detail : "The PDF request could not be completed.");
+  }
+  return data;
+}
 
+function verifiedPageButton(page) {
+  return `<button type="button" class="citation-pill" data-page="${page}">Page ${page}</button>`;
+}
+
+function wireVerifiedPages(container, source) {
+  container.querySelectorAll(".citation-pill").forEach((button) => {
+    button.onclick = () => {
+      if (state.currentPdfFile !== source) {
+        showNotification("This citation belongs to a different PDF version.", "warning", 3000);
+        return;
+      }
+      const page = Number(button.dataset.page);
+      jumpToPdfPage(page);
+      showNotification(`Navigated to verified citation on Page ${page}`, "info", 2000);
+    };
+  });
+}
+
+function renderGroundedReport(container, report, source) {
+  const coverage = `Reviewed ${report.pages_reviewed} of ${report.page_count} pages. `
+    + `${report.textless_pages.length} selected pages had no extractable text.`;
+  if (!report.sections.length) {
+    container.textContent = `${coverage} No text could be verified for the report.`;
+    return;
+  }
+  const renderedSections = report.sections.map((section) => `
+    <section>
+      <h4>${escapeHtml(section.title)}</h4>
+      <ul>${section.citations.map(citation => `
+        <li>${verifiedPageButton(citation.page)} “${escapeHtml(citation.quote)}”</li>
+      `).join("")}</ul>
+    </section>
+  `).join("");
   container.innerHTML = `
-    <div class="panel-section" style="background: var(--surface); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-        <span class="section-label" style="margin: 0;">Generated Summary</span>
-        <span style="font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border-color); color: var(--text-muted);">
-          ${escapeHtml(data.model_used || 'offline')} &bull; ${data.latency_ms || 0}ms
-        </span>
-      </div>
-
-      <div class="summary-body" style="font-size: 12px; line-height: 1.6; color: var(--text-main); white-space: pre-wrap; margin-bottom: 14px; padding: 8px; background: var(--bg); border-radius: 6px; border: 1px solid var(--border-color);">
-${escapeHtml(data.summary)}
-      </div>
-
-      <!-- Structured Insights Accordion -->
-      <div style="border-top: 1px solid var(--border-color); padding-top: 10px;">
-        <span class="section-label" style="margin-bottom: 6px;">Structured Insights</span>
-
-        ${insights.action_items && insights.action_items.length > 0 ? `
-          <div style="margin-bottom: 8px;">
-            <strong style="font-size: 11px; color: var(--accent);">Action Items (${insights.action_items.length}):</strong>
-            <ul style="font-size: 11px; padding-left: 16px; margin: 4px 0;">${actionItemsHtml}</ul>
-          </div>
-        ` : ''}
-
-        ${insights.decisions && insights.decisions.length > 0 ? `
-          <div style="margin-bottom: 8px;">
-            <strong style="font-size: 11px; color: var(--success);">Decisions Approved (${insights.decisions.length}):</strong>
-            <ul style="font-size: 11px; padding-left: 16px; margin: 4px 0;">${decisionsHtml}</ul>
-          </div>
-        ` : ''}
-
-        ${insights.risks && insights.risks.length > 0 ? `
-          <div style="margin-bottom: 8px;">
-            <strong style="font-size: 11px; color: var(--error);">Identified Risks (${insights.risks.length}):</strong>
-            <ul style="font-size: 11px; padding-left: 16px; margin: 4px 0;">${risksHtml}</ul>
-          </div>
-        ` : ''}
-
-        ${insights.dates && insights.dates.length > 0 ? `
-          <div style="margin-bottom: 6px;">
-            <strong style="font-size: 11px; color: var(--text-muted);">Key Dates:</strong>
-            <div style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px;">${datesHtml}</div>
-          </div>
-        ` : ''}
-
-        ${insights.entities && insights.entities.length > 0 ? `
-          <div style="margin-bottom: 6px;">
-            <strong style="font-size: 11px; color: var(--text-muted);">Key Entities:</strong>
-            <div style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px;">${entitiesHtml}</div>
-          </div>
-        ` : ''}
-      </div>
-
-      <div style="display: flex; gap: 8px; margin-top: 12px;">
-        <button type="button" class="btn-secondary" id="btnCopySummaryText" style="flex: 1; font-size: 11px; padding: 6px 8px;">
-          ${getLucideSvg("copy", 12)} Copy Summary
-        </button>
-        <button type="button" class="btn-secondary" id="btnDownloadSummaryMd" style="flex: 1; font-size: 11px; padding: 6px 8px;">
-          ${getLucideSvg("download", 12)} Download .md
-        </button>
-      </div>
-    </div>
+    <h3>Document evidence report</h3>
+    <p>${escapeHtml(coverage)}</p>
+    ${renderedSections}
+    <button type="button" class="btn-secondary" id="btnDownloadEvidenceReport">Download report</button>
   `;
-
-  document.getElementById("btnCopySummaryText").addEventListener("click", () => {
-    navigator.clipboard.writeText(data.summary);
-    showNotification("Summary copied to clipboard!", "success", 2500);
-  });
-
-  document.getElementById("btnDownloadSummaryMd").addEventListener("click", () => {
-    const mdContent = `# Document Summary\n\n${data.summary}\n\n## Insights\n- Action Items: ${(insights.action_items || []).join('; ')}\n- Decisions: ${(insights.decisions || []).join('; ')}\n- Risks: ${(insights.risks || []).join('; ')}\n`;
-    const blob = new Blob([mdContent], { type: "text/markdown" });
-    downloadBlob(blob, `document_summary_${data.level}.md`);
-  });
+  wireVerifiedPages(container, source);
+  container.querySelector("#btnDownloadEvidenceReport").onclick = () => {
+    const lines = ["Document evidence report", coverage];
+    for (const section of report.sections) {
+      lines.push("", section.title, ...section.citations.map(c => `Page ${c.page} — ${c.quote}`));
+    }
+    downloadBlob(new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }), "document-evidence-report.txt");
+  };
 }
 
 // =============================================================
@@ -8414,34 +8317,23 @@ function jumpToPdfPage(pageNum) {
   }
 }
 
-async function ensureAiDocumentIngested() {
-  if (state.aiDocumentId) return state.aiDocumentId;
-  if (!state.currentPdfFile) return null;
+let chatWelcomeTemplate;
 
-  const pill = document.getElementById("chatDocPill");
-  if (pill) pill.textContent = `Indexing ${state.currentPdfFile.name}...`;
-
-  const allowExternal = document.getElementById("chatAllowCloudAi")?.checked || false;
-  const formData = new FormData();
-  formData.append("file", state.currentPdfFile);
-
-  try {
-    const res = await fetch(`/api/ai/ingest?allow_external_ai=${allowExternal}`, {
-      method: "POST",
-      body: formData,
-    });
-    if (!res.ok) throw new Error(await res.text());
-    const data = await res.json();
-    state.aiDocumentId = data.document_id;
-    if (pill) {
-      pill.textContent = state.currentPdfFile.name;
-      pill.title = `${state.currentPdfFile.name} (${data.chunks_indexed} passages indexed)`;
-    }
-    return data.document_id;
-  } catch (err) {
-    if (pill) pill.textContent = `Indexing failed: ${err.message}`;
-    throw err;
+function resetAiChat() {
+  const container = document.getElementById("chatMessagesContainer");
+  if (container && chatWelcomeTemplate) {
+    container.replaceChildren(chatWelcomeTemplate.cloneNode(true));
+    wirePromptChips();
   }
+}
+
+function selectChatPdf(file) {
+  if (state.chatDocumentFile !== file) {
+    state.chatDocumentFile = file;
+    resetAiChat();
+  }
+  const pill = document.getElementById("chatDocPill");
+  if (pill) pill.textContent = file?.name || "No document";
 }
 
 function openAiChatDrawer(forceOpen = false) {
@@ -8468,21 +8360,7 @@ function openAiChatDrawer(forceOpen = false) {
   if (backdrop) backdrop.style.display = "none";
   drawerAiChat.style.display = "flex";
 
-  const pill = document.getElementById("chatDocPill");
-  if (pill) {
-    if (state.currentPdfFile) {
-      pill.textContent = state.currentPdfFile.name;
-      pill.title = state.aiDocumentId
-        ? `${state.currentPdfFile.name} (Indexed & Ready)`
-        : `${state.currentPdfFile.name} (Indexing...)`;
-      if (!state.aiDocumentId) {
-        ensureAiDocumentIngested().catch(() => {});
-      }
-    } else {
-      pill.textContent = "No Document Loaded";
-      pill.title = "";
-    }
-  }
+  selectChatPdf(state.currentPdfFile);
 
   const inputEl = document.getElementById("chatInputText");
   if (inputEl) setTimeout(() => inputEl.focus(), 150);
@@ -8499,7 +8377,7 @@ function renderAiChatTool() {
     <div class="panel-section">
       <div class="section-label">AI Document Assistant</div>
       <p style="font-size: 12px; line-height: 1.5; color: var(--text-muted); margin-bottom: 12px;">
-        Chat directly with your document using Hybrid RAG (Reciprocal Rank Fusion) and token-by-token streaming with verifiable database citations.
+        Ask for an overview or a fact stated directly in the PDF, such as “What is the payment term?”
       </p>
 
       <button type="button" class="btn-primary" id="btnOpenSidecarChat" style="width: 100%;">
@@ -8510,17 +8388,8 @@ function renderAiChatTool() {
     <div class="panel-section">
       <div class="section-label">Common Queries</div>
       <div style="display: flex; flex-direction: column; gap: 6px;">
-        <button type="button" class="btn-secondary prompt-side-btn" data-query="What is the primary objective of this document?" style="text-align: left; font-size: 11px;">
-          What is the primary objective?
-        </button>
-        <button type="button" class="btn-secondary prompt-side-btn" data-query="List all action items, assignees, and deadlines." style="text-align: left; font-size: 11px;">
-          List action items &amp; deadlines
-        </button>
-        <button type="button" class="btn-secondary prompt-side-btn" data-query="What risks, legal liabilities, or penalties are identified?" style="text-align: left; font-size: 11px;">
-          Identify risks &amp; liabilities
-        </button>
-        <button type="button" class="btn-secondary prompt-side-btn" data-query="Summarize all executive decisions and resolutions." style="text-align: left; font-size: 11px;">
-          Summarize executive decisions
+        <button type="button" class="btn-secondary prompt-side-btn" data-query="Summarize this document">
+          Summarize this document
         </button>
       </div>
     </div>
@@ -8532,7 +8401,7 @@ function renderAiChatTool() {
     buildDropZone(".pdf", false, (file) => {
       setActivePdf(file);
       renderDocStatusBadge("aiChatFileInfo");
-      ensureAiDocumentIngested().catch(() => {});
+      selectChatPdf(file);
     })
   );
 
@@ -8559,22 +8428,7 @@ function setupAiChatSystem() {
   const form = document.getElementById("chatForm");
   const inputEl = document.getElementById("chatInputText");
   const clearBtn = document.getElementById("btnClearChatHistory");
-  const privacyToggle = document.getElementById("chatAllowCloudAi");
-
-  if (privacyToggle) {
-    privacyToggle.addEventListener("change", () => {
-      const ind = document.getElementById("chatPrivacyIndicator");
-      if (ind) {
-        if (privacyToggle.checked) {
-          ind.innerHTML = `<span class="privacy-dot cloud-active"></span> External Cloud AI`;
-          ind.title = "External Cloud AI permitted (F13 privacy gate enabled)";
-        } else {
-          ind.innerHTML = `<span class="privacy-dot"></span> Offline Local`;
-          ind.title = "Local-First Privacy Gate active (0 external network egress)";
-        }
-      }
-    });
-  }
+  chatWelcomeTemplate = document.getElementById("chatWelcomeMsg")?.cloneNode(true);
 
   if (form) {
     form.addEventListener("submit", (e) => {
@@ -8596,36 +8450,7 @@ function setupAiChatSystem() {
     });
   }
 
-  if (clearBtn) {
-    clearBtn.addEventListener("click", () => {
-      state.chatHistory = [];
-      const container = document.getElementById("chatMessagesContainer");
-      if (container) {
-        container.innerHTML = `
-          <div class="chat-message assistant welcome-msg" id="chatWelcomeMsg">
-            <div class="msg-avatar">
-              ${getLucideSvg("sparkles", 14)}
-            </div>
-            <div class="msg-content">
-              <div class="msg-bubble">
-                <p>Chat history cleared. What would you like to explore next in your document?</p>
-                <div class="chat-prompt-chips" id="chatPromptChips">
-                  <button type="button" class="prompt-chip" data-query="What is the primary objective of this document?">Primary objective?</button>
-                  <button type="button" class="prompt-chip" data-query="List all action items and deadlines.">Action items &amp; deadlines?</button>
-                  <button type="button" class="prompt-chip" data-query="What risks or legal liabilities are identified?">Risks &amp; liabilities?</button>
-                  <button type="button" class="prompt-chip" data-query="Summarize key executive decisions.">Key decisions?</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        `;
-        wirePromptChips();
-      }
-      const gBadge = document.getElementById("chatGroundingBadge");
-      if (gBadge) gBadge.style.display = "none";
-      showNotification("Chat conversation reset.", "info", 2000);
-    });
-  }
+  clearBtn?.addEventListener("click", resetAiChat);
 
   wirePromptChips();
 }
@@ -8687,182 +8512,43 @@ function scrollChatToBottom() {
   }
 }
 
-function updateAssistantBubbleContent(bubble, text, citations, grounding) {
-  if (!bubble) return;
-
-  let citationsHtml = "";
-  if (citations && citations.length > 0) {
-    const pills = citations.map(c => `
-      <button type="button" class="citation-pill" data-page="${c.page}" title="${escapeHtml(c.quote)}">
-        ${getLucideSvg("link", 11)} Page ${c.page}
-      </button>
-    `).join("");
-
-    const refItems = citations.map(c => `
-      <div class="reference-item" data-page="${c.page}">
-        <div style="font-weight: 600; color: var(--accent); display: flex; align-items: center; gap: 4px;">
-          ${getLucideSvg("file-text", 11)} Page ${c.page}
-        </div>
-        <div style="color: var(--text-muted); font-style: italic;">&ldquo;${escapeHtml(c.quote)}&rdquo;</div>
-      </div>
-    `).join("");
-
-    citationsHtml = `
-      <div style="margin-top: 8px;">
-        <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); margin-bottom: 2px;">Citations:</div>
-        <div>${pills}</div>
-        <details class="references-box" style="margin-top: 6px;">
-          <summary class="references-header">Show References (${citations.length})</summary>
-          <div class="references-list">${refItems}</div>
-        </details>
-      </div>
-    `;
-  }
-
-  let groundingHtml = "";
-  if (grounding && grounding.confidence) {
-    let gColor = "var(--success)";
-    if (grounding.confidence === "Medium") gColor = "var(--warning)";
-    if (grounding.confidence === "Low") gColor = "var(--error)";
-    groundingHtml = `
-      <div style="font-size: 10px; color: ${gColor}; margin-top: 6px; display: flex; align-items: center; gap: 4px; font-weight: 600;">
-        <span style="width: 5px; height: 5px; border-radius: 50%; background: ${gColor}; display: inline-block;"></span>
-        ${Math.round(grounding.score * 100)}% Grounded (${grounding.confidence} Confidence)
-      </div>
-    `;
-  }
-
-  bubble.innerHTML = `
-    <div class="stream-text" style="white-space: pre-wrap;">${escapeHtml(text)}</div>
-    ${groundingHtml}
-    ${citationsHtml}
-  `;
-
-  bubble.querySelectorAll(".citation-pill, .reference-item").forEach((btn) => {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      const pageNum = parseInt(btn.dataset.page, 10);
-      if (pageNum) {
-        jumpToPdfPage(pageNum);
-        showNotification(`Navigated to verified citation on Page ${pageNum}`, "info", 2000);
-      }
-    };
-  });
-}
-
-function updateGroundingBadge(grounding) {
-  const badge = document.getElementById("chatGroundingBadge");
-  const text = document.getElementById("chatGroundingText");
-  if (!badge || !text || !grounding) return;
-
-  badge.style.display = "inline-flex";
-  text.textContent = `${Math.round(grounding.score * 100)}% Grounded (${grounding.confidence})`;
-}
-
 async function handleChatSubmit() {
-  const inputEl = document.getElementById("chatInputText");
-  if (!inputEl) return;
-  const query = inputEl.value.trim();
-  if (!query) return;
-  if (state.isStreamingChat) return;
-
-  if (!state.currentPdfFile) {
-    showNotification("Please upload or load a PDF document before asking questions.", "warning");
+  const input = document.getElementById("chatInputText");
+  const query = input?.value.trim();
+  if (!query || state.isAnswering) return;
+  const source = state.currentPdfFile;
+  if (!source) {
+    showNotification("Upload or load a PDF before asking a question.", "warning");
     return;
   }
 
-  inputEl.value = "";
-  inputEl.style.height = "auto";
-
-  const welcomeChips = document.getElementById("chatPromptChips");
-  if (welcomeChips) welcomeChips.style.display = "none";
-
+  selectChatPdf(source);
+  input.value = "";
+  input.style.height = "auto";
   appendUserChatMessage(query);
-  const assistantBubble = appendAssistantChatMessagePlaceholder();
-  state.isStreamingChat = true;
+  const bubble = appendAssistantChatMessagePlaceholder();
+  if (!bubble) return;
+  state.isAnswering = true;
 
   try {
-    const docId = await ensureAiDocumentIngested();
-    const allowCloud = document.getElementById("chatAllowCloudAi")?.checked || false;
-
-    const payload = {
-      document_id: docId,
-      query: query,
-      allow_external_ai: allowCloud,
-      messages: state.chatHistory.map((m) => ({ role: m.role, content: m.content })),
-      stream: true,
-    };
-
-    const response = await fetch("/api/ai/chat/stream", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      throw new Error(await response.text());
+    const fields = new FormData();
+    fields.append("file", source);
+    fields.append("question", query);
+    const result = await requestGroundedPdf("/api/ai/grounded/ask", fields);
+    if (!bubble.isConnected) return;
+    if (state.currentPdfFile !== source) {
+      bubble.textContent = "The active PDF changed. Ask your question again.";
+      return;
     }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let accumulatedText = "";
-    let citations = [];
-    let grounding = null;
-    let buffer = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop();
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith(":")) continue;
-        if (trimmed.startsWith("data: ")) {
-          const dataStr = trimmed.slice(6).trim();
-          if (dataStr === "[DONE]") break;
-          try {
-            const event = JSON.parse(dataStr);
-            if (event.type === "token") {
-              accumulatedText += event.content;
-              updateAssistantBubbleContent(assistantBubble, accumulatedText, citations, grounding);
-            } else if (event.type === "citations") {
-              citations = event.citations || [];
-              updateAssistantBubbleContent(assistantBubble, accumulatedText, citations, grounding);
-            } else if (event.type === "grounding") {
-              grounding = event;
-              updateAssistantBubbleContent(assistantBubble, accumulatedText, citations, grounding);
-              updateGroundingBadge(grounding);
-            } else if (event.type === "status") {
-              if (assistantBubble && !accumulatedText) {
-                assistantBubble.innerHTML = `<span style="color: var(--text-muted); font-style: italic;">${escapeHtml(event.message)}</span>`;
-              }
-            } else if (event.type === "done") {
-              updateAssistantBubbleContent(assistantBubble, accumulatedText, citations, grounding);
-            }
-          } catch (err) {
-            console.warn("Error parsing SSE event:", err);
-          }
-        }
-      }
-    }
-
-    state.chatHistory.push({ role: "user", content: query });
-    state.chatHistory.push({
-      role: "assistant",
-      content: accumulatedText,
-      citations: citations,
-      grounding: grounding,
-    });
-  } catch (err) {
-    if (assistantBubble) {
-      assistantBubble.innerHTML = `<span style="color: var(--error);">Error: ${escapeHtml(err.message || String(err))}</span>`;
-    }
+    bubble.innerHTML = `
+      <div class="stream-text" style="white-space: pre-wrap;">${escapeHtml(result.answer)}</div>
+      ${result.citations.map(citation => verifiedPageButton(citation.page)).join("")}
+    `;
+    wireVerifiedPages(bubble, source);
+  } catch (error) {
+    bubble.textContent = error.message;
   } finally {
-    state.isStreamingChat = false;
+    state.isAnswering = false;
     scrollChatToBottom();
   }
 }

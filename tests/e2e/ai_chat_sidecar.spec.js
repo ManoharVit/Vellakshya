@@ -1,8 +1,8 @@
 const { test, expect } = require('@playwright/test');
 
-test.describe('Milestone 2: Streaming RAG & Sidecar Chat E2E', () => {
-  test('should open AI Chat drawer, stream Q&A response, display citations, and jump to page on citation click', async ({ page }) => {
-    await page.goto('http://127.0.0.1:8000');
+test.describe('PDF-only cited chat', () => {
+  test('should open AI Chat drawer, return a verified answer, display citations, and jump to page on citation click', async ({ page }) => {
+    await page.goto('/');
     await page.waitForLoadState('networkidle');
 
     // Ensure Light theme is active
@@ -41,7 +41,7 @@ test.describe('Milestone 2: Streaming RAG & Sidecar Chat E2E', () => {
     await expect(userMsg).toBeVisible();
     await expect(userMsg).toContainText('What is the executive summary');
 
-    // Wait for streamed assistant response and citation pill
+    // Wait for the verified answer and citation pill
     const assistantMsg = page.locator('.chat-message.assistant').nth(1);
     await expect(assistantMsg).toBeVisible({ timeout: 10000 });
 
@@ -49,6 +49,7 @@ test.describe('Milestone 2: Streaming RAG & Sidecar Chat E2E', () => {
     const citationPill = assistantMsg.locator('.citation-pill').first();
     await expect(citationPill).toBeVisible({ timeout: 10000 });
     await expect(citationPill).toContainText('Page');
+    await expect(page.locator('#chatAllowCloudAi')).toHaveCount(0);
 
     // Click citation pill to trigger page jump
     await citationPill.click();
@@ -57,6 +58,11 @@ test.describe('Milestone 2: Streaming RAG & Sidecar Chat E2E', () => {
     const toast = page.locator('.app-toast-message');
     await expect(toast).toBeVisible();
     await expect(toast).toContainText('Navigated to verified citation');
+    await inputEl.fill('What is the capital of France?');
+    await page.click('#btnChatSend');
+    const refusal = page.locator('.chat-message.assistant').nth(2);
+    await expect(refusal).toContainText("I can't answer based on the document.");
+    await expect(refusal.locator('.citation-pill')).toHaveCount(0);
 
     // Capture screenshot of sidecar chat drawer in light mode if local artifact directory exists
     const fs = require('fs');
@@ -70,7 +76,7 @@ test.describe('Milestone 2: Streaming RAG & Sidecar Chat E2E', () => {
   });
 
   test('should open AI Chat from sidebar navigation and support prompt chips', async ({ page }) => {
-    await page.goto('http://127.0.0.1:8000');
+    await page.goto('/');
     await page.waitForLoadState('networkidle');
 
     // Load sample invoice

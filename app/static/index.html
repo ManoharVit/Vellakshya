@@ -749,13 +749,10 @@
             <!-- Active Document Context Bar -->
             <div class="chat-doc-context-bar" id="chatDocContextBar">
                 <div class="chat-doc-info">
-                    <span class="chat-doc-pill" id="chatDocPill">No Document Ingested</span>
-                    <span class="chat-privacy-indicator" id="chatPrivacyIndicator" title="Local-First Privacy Gate (F13)">
-                        <span class="privacy-dot"></span> Offline Local
+                    <span class="chat-doc-pill" id="chatDocPill">No document</span>
+                    <span class="chat-privacy-indicator" id="chatPrivacyIndicator" title="Answers use the active PDF text only">
+                        <span class="privacy-dot"></span> PDF only
                     </span>
-                </div>
-                <div class="chat-grounding-badge" id="chatGroundingBadge" style="display: none;">
-                    <span class="grounding-dot"></span> <span id="chatGroundingText">100% Grounded</span>
                 </div>
             </div>
 
@@ -767,12 +764,9 @@
                     </div>
                     <div class="msg-content">
                         <div class="msg-bubble">
-                            <p>Hello! I am your grounded document assistant. Ask any question about your active document, and I'll retrieve relevant passages with verifiable page citations.</p>
+                            <p>Ask for a fact stated in this PDF, such as “What is the due date?” Answers quote the document with a page reference.</p>
                             <div class="chat-prompt-chips" id="chatPromptChips">
-                                <button type="button" class="prompt-chip" data-query="What is the primary objective of this document?">Primary objective?</button>
-                                <button type="button" class="prompt-chip" data-query="List all action items and deadlines.">Action items &amp; deadlines?</button>
-                                <button type="button" class="prompt-chip" data-query="What risks or legal liabilities are identified?">Risks &amp; liabilities?</button>
-                                <button type="button" class="prompt-chip" data-query="Summarize key executive decisions.">Key decisions?</button>
+                                <button type="button" class="prompt-chip" data-query="Summarize this document">Summarize this document</button>
                             </div>
                         </div>
                     </div>
@@ -782,14 +776,8 @@
 
         <!-- Chat Input Footer -->
         <div class="chat-input-footer">
-            <div class="chat-privacy-toggle-wrap">
-                <label class="chat-privacy-toggle-label" style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); cursor: pointer;">
-                    <input type="checkbox" id="chatAllowCloudAi" />
-                    <span>Allow Cloud AI (External)</span>
-                </label>
-            </div>
             <form id="chatForm" class="chat-form">
-                <textarea id="chatInputText" class="chat-textarea" placeholder="Ask a question about the document... (Enter to send)" rows="1"></textarea>
+                <textarea id="chatInputText" class="chat-textarea" placeholder="Ask a question about the PDF" maxlength="300" rows="1"></textarea>
                 <button type="submit" class="btn-chat-send" id="btnChatSend" title="Send Question">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                 </button>

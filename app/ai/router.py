@@ -7,8 +7,9 @@ and local-first PII redaction workflows.
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+from anyio import CapacityLimiter, to_process
 from fastapi import (
     APIRouter,
     Depends,
@@ -27,6 +28,13 @@ from sqlalchemy.orm import Session
 from app.ai.analytics import analyze_pdf_document, compute_document_analytics
 from app.ai.chunking import extract_chunks_from_pdf_bytes
 from app.ai.embeddings import DEFAULT_EMBEDDING_DIM, DEFAULT_EMBEDDING_MODEL, get_embedding
+from app.ai.grounded import (
+    GroundedAnswer,
+    GroundedInputError,
+    GroundedReport,
+    answer_pdf,
+    report_pdf,
+)
 from app.ai.models import (
     AnalyticsRequest,
     AnalyticsResponse,
@@ -57,6 +65,7 @@ from app.ai.translation import (
     SUPPORTED_LANGUAGES,
     execute_document_translation,
 )
+from app.core.config import MAX_UPLOAD_SIZE_BYTES
 from app.models.db import get_db
 from app.services import auth
 from app.services.multi_format import process_multi_format_document
@@ -108,6 +117,39 @@ def _resolve_ai_actor(
     if x_user_id:
         return x_user_id
     return None
+
+
+# Keep extraction off the request event loop and bound concurrent PDF processing.
+_grounded_slots = CapacityLimiter(1)
+
+
+async def _run_grounded(operation, file: UploadFile, *args):
+    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(status_code=413, detail="The PDF exceeds the 30 MiB upload limit.")
+    async with _grounded_slots:
+        data = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
+        if len(data) > MAX_UPLOAD_SIZE_BYTES:
+            raise HTTPException(status_code=413, detail="The PDF exceeds the 30 MiB upload limit.")
+        try:
+            return await to_process.run_sync(operation, data, *args, cancellable=True)
+        except GroundedInputError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/grounded/ask", response_model=GroundedAnswer)
+async def ask_uploaded_pdf(
+    file: UploadFile = File(...), question: str = Form(..., min_length=1, max_length=300)
+) -> GroundedAnswer:
+    return await _run_grounded(answer_pdf, file, question)
+
+
+@router.post("/grounded/report", response_model=GroundedReport)
+async def report_uploaded_pdf(
+    file: UploadFile = File(...),
+    page_range: str = Form("all", max_length=256),
+    depth: Literal["short", "medium", "long", "detailed"] = Form("medium"),
+) -> GroundedReport:
+    return await _run_grounded(report_pdf, file, page_range, depth)
 
 
 @router.post("/ingest", summary="Ingest PDF for RAG Chat")

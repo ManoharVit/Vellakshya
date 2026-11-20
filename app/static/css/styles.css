@@ -2385,9 +2385,11 @@ button,
 
 .app-toast.toast-info {
   border-left: 4px solid var(--accent-color);
+  pointer-events: none;
 }
 
 .app-toast-close {
+  pointer-events: auto;
   background: transparent;
   border: none;
   color: var(--text-muted);

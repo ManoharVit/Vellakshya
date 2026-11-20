@@ -5,7 +5,7 @@ const artifactDir = '/Users/girimanoharv/.gemini/antigravity/brain/0e08655c-3da7
 
 test.describe('Milestone 1: Analytics & Summarizer E2E', () => {
   test('should open Document Analytics in Light Theme, analyze custom text and render statistical cards', async ({ page }) => {
-    await page.goto('http://127.0.0.1:8000');
+    await page.goto('/');
     await page.waitForLoadState('networkidle');
 
     // Ensure Light theme is active
@@ -52,8 +52,8 @@ test.describe('Milestone 1: Analytics & Summarizer E2E', () => {
     }
   });
 
-  test('should open Smart Summarizer, summarize sample report and render insights in Light Theme', async ({ page }) => {
-    await page.goto('http://127.0.0.1:8000');
+  test('generates a PDF-only cited report for a selected page', async ({ page }) => {
+    await page.goto('/');
     await page.waitForLoadState('networkidle');
 
     // Ensure Light theme is active
@@ -80,14 +80,10 @@ test.describe('Milestone 1: Analytics & Summarizer E2E', () => {
     await expect(page.locator('#currentToolTitle')).toContainText('Smart Summarizer');
 
     // Verify controls
-    await expect(page.locator('#sumLevel')).toBeVisible();
     await expect(page.locator('#sumLength')).toBeVisible();
-    await expect(page.locator('#sumTone')).toBeVisible();
-    await expect(page.locator('#sumFormat')).toBeVisible();
-    await expect(page.locator('#sumAllowCloudAi')).not.toBeChecked();
-
-    // Select Structured Report output
-    await page.selectOption('#sumFormat', 'structured_report');
+    await expect(page.locator('#sumAllowCloudAi')).toHaveCount(0);
+    await page.selectOption('#sumLength', 'detailed');
+    await page.locator('#sumScope').fill('3');
 
     // Generate Smart Summary
     await page.click('#btnRunSummarizer');
@@ -95,8 +91,15 @@ test.describe('Milestone 1: Analytics & Summarizer E2E', () => {
     // Wait for results
     const results = page.locator('#summarizerResultsContainer');
     await expect(results).toBeVisible();
-    await expect(results).toContainText('Generated Summary');
-    await expect(results).toContainText('Executive Report');
+    await expect(results).toContainText('Document evidence report');
+    await expect(results).toContainText('Reviewed 1 of 3 pages');
+    await expect(results.getByRole('button', { name: 'Page 3' }).first()).toBeVisible();
+    await expect(results.getByRole('button', { name: 'Page 1' })).toHaveCount(0);
+    const downloadEvent = page.waitForEvent('download');
+    await results.getByRole('button', { name: 'Download report' }).click();
+    const download = await downloadEvent;
+    expect(download.suggestedFilename()).toBe('document-evidence-report.txt');
+    expect(fs.readFileSync(await download.path(), 'utf8')).toContain('Page 3');
 
     await results.scrollIntoViewIfNeeded();
 

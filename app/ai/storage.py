@@ -112,12 +112,18 @@ def store_document_and_chunks(
         db.add(doc)
         db.flush()
     else:
+        if existing_doc.owner_id != owner_id:
+            raise PermissionError("The AI index belongs to another owner.")
+        existing_doc.embedding_model = embedding_model  # type: ignore[assignment]
+        existing_doc.embedding_dim = embedding_dim  # type: ignore[assignment]
         existing_doc.allow_external_ai = allow_external_ai  # type: ignore[assignment]
         # Delete old chunks for clean replacement
         db.query(AIChunk).filter(AIChunk.document_id == document_id).delete()
         db.flush()
 
-    for chunk, emb in zip(chunks, embeddings):
+    if len(chunks) != len(embeddings):
+        raise ValueError("Each chunk requires one embedding.")
+    for chunk, emb in zip(chunks, embeddings, strict=True):
         stored_chunk = AIChunk(
             id=chunk.id,
             document_id=document_id,

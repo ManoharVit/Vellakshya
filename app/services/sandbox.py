@@ -118,11 +118,14 @@ async def run_sandboxed_task(
             stdout_data, stderr_data = await asyncio.wait_for(
                 proc.communicate(), timeout=float(timeout_seconds)
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as error:
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
+            await asyncio.shield(proc.communicate())
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise SandboxTimeoutError(
                 f"Sandbox execution timed out after {timeout_seconds} seconds."
             )

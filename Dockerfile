@@ -6,6 +6,8 @@ FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \
+    tesseract-ocr \
+    tesseract-ocr-eng \
     fonts-dejavu-core \
     fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*

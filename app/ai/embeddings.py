@@ -100,16 +100,7 @@ def get_embedding_with_metadata(
     # 1. Local-first path: If external AI is disallowed, produce explicitly tagged local vector
     if not allow_external:
         vec = generate_deterministic_embedding(text, dim=dim)
-        effective_model = (
-            LOCAL_DETERMINISTIC_HASH_MODEL
-            if model_name
-            in (
-                DEFAULT_EMBEDDING_MODEL,
-                DEPRECATED_GEMINI_EMBEDDING_MODEL,
-                PINNED_LOCAL_EMBEDDING_CANDIDATE,
-            )
-            else model_name
-        )
+        effective_model = LOCAL_DETERMINISTIC_HASH_MODEL
         return EmbeddingResult(
             vector=vec,
             model_name=effective_model,

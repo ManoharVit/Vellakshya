@@ -2760,6 +2760,15 @@ async function clientReorderPages(file, pageOrder) {
   return new Blob([outBytes], { type: "application/pdf" });
 }
 
+async function requireSafeEditResponse(response) {
+  if ([400, 401, 403, 409, 413, 415, 422].includes(response.status)) {
+    const payload = await response.json().catch(() => ({}));
+    const error = new Error(payload.detail || "This edit cannot be applied safely.");
+    error.pdfEditRejected = true;
+    throw error;
+  }
+}
+
 async function executeWordReplace() {
   if (!state.currentPdfFile) {
     showNotification("No active document loaded.", "warning");
@@ -2841,6 +2850,7 @@ async function executeWordReplace() {
         formData.append("page_num", String(match.pageNum));
 
         const res = await fetch("/api/edit/replace-text", { method: "POST", body: formData });
+          await requireSafeEditResponse(res);
         if (res.ok) {
           blob = await res.blob();
           const warnH = res.headers.get("X-Collision-Warnings");
@@ -2850,10 +2860,10 @@ async function executeWordReplace() {
               if (warns && warns.length > 0) {
                 showNotification(`${warns[0]}`, "warning", 5000);
               }
-            } catch (_) {}
+            } catch (error) { if (error.pdfEditRejected) throw error; }
           }
         }
-      } catch (_) {}
+      } catch (error) { if (error.pdfEditRejected) throw error; }
     }
 
     if (!blob) {
@@ -2922,6 +2932,7 @@ async function executeWordReplaceAll() {
         formData.append("match_case", state.wordFindMatchCase ? "true" : "false");
 
         const res = await fetch("/api/edit/replace-text", { method: "POST", body: formData });
+          await requireSafeEditResponse(res);
         if (res.ok) {
           count = res.headers.get("X-Replacement-Count") || "all";
           blob = await res.blob();
@@ -2932,10 +2943,10 @@ async function executeWordReplaceAll() {
               if (warns && warns.length > 0) {
                 showNotification(`${warns[0]}`, "warning", 5000);
               }
-            } catch (_) {}
+            } catch (error) { if (error.pdfEditRejected) throw error; }
           }
         }
-      } catch (_) {}
+      } catch (error) { if (error.pdfEditRejected) throw error; }
     }
 
     if (!blob) {
@@ -3463,7 +3474,7 @@ async function performUndo() {
   if (state.historyIndex <= 0) return;
   state.historyIndex--;
   const snapshot = state.history[state.historyIndex];
-  state.currentPdfFile = snapshot.file;
+  activateFileForAi(snapshot.file);
   state.editCount = state.historyIndex;
 
   setPreviewContent(snapshot.blob, "application/pdf", snapshot.file.name);
@@ -3481,7 +3492,7 @@ async function performRedo() {
   if (state.historyIndex >= state.history.length - 1) return;
   state.historyIndex++;
   const snapshot = state.history[state.historyIndex];
-  state.currentPdfFile = snapshot.file;
+  activateFileForAi(snapshot.file);
   state.editCount = state.historyIndex;
 
   setPreviewContent(snapshot.blob, "application/pdf", snapshot.file.name);
@@ -3543,8 +3554,126 @@ function setupUndoRedo() {
   updateUndoRedoUI();
 }
 
-function setActivePdf(file) {
+const workspaceJobs = new WeakMap();
+const workspaceSession = (() => {
+  const key = "vellakshya-workspace-session";
+  try {
+    const active = sessionStorage.getItem(key);
+    if (active && /^[a-f0-9]{64}$/.test(active)) return active;
+  } catch (_) {}
+  const session = Array.from(crypto.getRandomValues(new Uint8Array(32)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  try { sessionStorage.setItem(key, session); } catch (_) {}
+  return session;
+})();
+const workspacePath = "/api/ai/workspace-documents";
+
+function activateFileForAi(file) {
   state.currentPdfFile = file;
+  if (file) {
+    const job = workspaceJob(file);
+    updateWorkspaceAiStatus(file, job);
+  }
+}
+
+async function workspaceRequest(path, options = {}) {
+  const response = await fetch(workspacePath + path, {
+    ...options,
+    headers: { ...options.headers, "X-Workspace-Session": workspaceSession },
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    throw new Error(typeof data?.detail === "string" ? data.detail : "PDF preparation is unavailable.");
+  }
+  return data;
+}
+
+function workspaceJob(file) {
+  let job = workspaceJobs.get(file);
+  if (!job || (job.status && job.status.expires_at * 1000 <= Date.now())) {
+    const fields = new FormData();
+    fields.append("file", file);
+    job = { status: null, update: null, error: null };
+    workspaceJobs.set(file, job);
+    job.upload = workspaceRequest("", { method: "POST", body: fields }).then(status => {
+      job.status = status;
+      return status;
+    }).catch(error => {
+      job.error = error.message;
+      return null;
+    });
+    void watchWorkspace(file, job);
+  }
+  return job;
+}
+
+async function refreshWorkspace(job) {
+  if (!job.update) {
+    job.update = workspaceRequest("/" + job.status.id).then(status => {
+      job.status = status;
+      return status;
+    }).finally(() => { job.update = null; });
+  }
+  return job.update;
+}
+
+function updateWorkspaceAiStatus(file, job) {
+  if (state.currentPdfFile !== file) return;
+  const status = document.getElementById("chatProcessingState");
+  if (!status) return;
+  const retry = document.getElementById("btnRetryPdfPreparation");
+  retry.hidden = !["processing_failed", "summary_failed"].includes(job.status?.stage);
+  const extractive = job.status?.retrieval_mode === "local-deterministic-hash-v1";
+  status.textContent = job.error || ({
+    queued: "Queued for processing",
+    indexing: "Reading and indexing PDF",
+    indexed: "Chat ready · preparing summary",
+    summarizing: "Chat ready · preparing summary",
+    ready: extractive ? "PDF ready · extractive answers and source report" : "Chat and summary ready",
+    invalid_pdf: "PDF cannot be read",
+    processing_failed: "PDF processing failed",
+    summary_failed: "Chat ready · summary failed",
+  }[job.status?.stage] || "Uploading PDF");
+}
+
+async function watchWorkspace(file, job) {
+  await job.upload;
+  try {
+    while (state.currentPdfFile === file && job.status &&
+      !["ready", "invalid_pdf", "processing_failed", "summary_failed"].includes(job.status.stage)) {
+      updateWorkspaceAiStatus(file, job);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (state.currentPdfFile === file) await refreshWorkspace(job);
+    }
+  } catch (error) {
+    job.error = error.message;
+  }
+  updateWorkspaceAiStatus(file, job);
+}
+
+async function waitForWorkspace(file, readiness, onWait) {
+  const job = workspaceJob(file);
+  await job.upload;
+  while (state.currentPdfFile === file) {
+    if (job.error) throw new Error(job.error);
+    if (job.status?.[readiness]) return job.status.id;
+    if (["invalid_pdf", "processing_failed", "summary_failed"].includes(job.status?.stage)) {
+      throw new Error(job.status.stage === "invalid_pdf" ? "Upload a readable, unlocked PDF." : "PDF processing failed.");
+    }
+    onWait();
+    await new Promise(resolve => setTimeout(resolve, 500));
+    if (state.currentPdfFile === file) await refreshWorkspace(job);
+  }
+  throw new Error("The active PDF changed.");
+}
+
+function isWorkspaceOverview(question) {
+  const query = question.trim().replace(/[?.]+$/, "");
+  return /^(?:summari[sz]e (?:this|the) (?:pdf|document|file|report)|explain (?:this|the) (?:pdf|document|file|report)(?: in plain english)?|what is (?:this|the) (?:pdf|document|file|report) about|what is (?:the executive summary|an overview) of (?:this|the) (?:[\w-]+ )?(?:document|report))$/i.test(query);
+}
+
+function setActivePdf(file) {
+  activateFileForAi(file);
   state.aiDocumentId = null;
 
   // Dynamic document title update (Item 3)
@@ -3609,7 +3738,7 @@ function updateActivePdfFromBlob(blob, actionDesc = "edit") {
   const baseName = originalName.replace(/\.pdf$/i, "");
   const newName = originalName.startsWith("edited_") ? originalName : `edited_${originalName}`;
   const updatedFile = new File([blob], originalName, { type: "application/pdf" });
-  state.currentPdfFile = updatedFile;
+  activateFileForAi(updatedFile);
   selectChatPdf(updatedFile);
 
   // Push snapshot to history
@@ -3641,7 +3770,7 @@ function renderDocStatusBadge(containerId, onRevertCallback = null) {
   if (btnRev) {
     btnRev.addEventListener("click", () => {
       if (confirm("Discard all in-memory edits and revert to the originally uploaded file?")) {
-        state.currentPdfFile = state.originalPdfFile;
+        activateFileForAi(state.originalPdfFile);
         state.editCount = 0;
         state.history = [{
           blob: state.originalPdfFile,
@@ -4068,7 +4197,7 @@ function renderSplitTool() {
 
   document.getElementById("splitUploadArea").appendChild(
     buildDropZone(".pdf", false, (file) => {
-      state.currentPdfFile = file;
+      activateFileForAi(file);
       setPreviewContent(file, "application/pdf", file.name);
       renderWorkflowStepper(toolConfigPanel, ["Upload PDF", "Set Ranges", "Download Split"], 1);
     })
@@ -4706,7 +4835,7 @@ function renderExtractTool() {
 
   document.getElementById("extractUploadArea").appendChild(
     buildDropZone(".pdf", false, (file) => {
-      state.currentPdfFile = file;
+      activateFileForAi(file);
       setPreviewContent(file, "application/pdf", file.name);
     })
   );
@@ -5244,6 +5373,7 @@ function renderReplaceTextTool() {
       if (!isNetlify) {
         try {
           const res = await fetch("/api/edit/replace-text", { method: "POST", body: formData });
+          await requireSafeEditResponse(res);
           if (res.ok) {
             count = res.headers.get("X-Replacement-Count") || String(rules.length);
             blob = await res.blob();
@@ -5254,10 +5384,10 @@ function renderReplaceTextTool() {
                 if (warns && warns.length > 0) {
                   showNotification(`Notice: ${warns[0]}`, "warning", 6000);
                 }
-              } catch (_) {}
+              } catch (error) { if (error.pdfEditRejected) throw error; }
             }
           }
-        } catch (_) {}
+        } catch (error) { if (error.pdfEditRejected) throw error; }
       }
 
       if (!blob) {
@@ -5409,8 +5539,9 @@ function renderInsertTextTool() {
           formData.append("bg_fill", document.getElementById("insBgFill").checked);
 
           const res = await fetch("/api/edit/insert-text", { method: "POST", body: formData });
+          await requireSafeEditResponse(res);
           if (res.ok) blob = await res.blob();
-        } catch (_) {}
+        } catch (error) { if (error.pdfEditRejected) throw error; }
       }
 
       if (!blob) {
@@ -5864,7 +5995,7 @@ function renderEncryptTool() {
 
   document.getElementById("encUploadArea").appendChild(
     buildDropZone(".pdf", false, (file) => {
-      state.currentPdfFile = file;
+      activateFileForAi(file);
       setPreviewContent(file, "application/pdf", file.name);
     })
   );
@@ -6082,7 +6213,7 @@ function renderFormsTool() {
 
   document.getElementById("formUploadArea").appendChild(
     buildDropZone(".pdf", false, async (file) => {
-      state.currentPdfFile = file;
+      activateFileForAi(file);
       setPreviewContent(file, "application/pdf", file.name);
 
       // Fetch fields
@@ -6172,7 +6303,7 @@ function renderPdfToImagesTool() {
 
   document.getElementById("imgUploadArea").appendChild(
     buildDropZone(".pdf", false, (file) => {
-      state.currentPdfFile = file;
+      activateFileForAi(file);
       setPreviewContent(file, "application/pdf", file.name);
     })
   );
@@ -6260,7 +6391,7 @@ function renderMarkdownTool() {
 
   document.getElementById("mdUploadArea").appendChild(
     buildDropZone(".pdf", false, (file) => {
-      state.currentPdfFile = file;
+      activateFileForAi(file);
       setPreviewContent(file, "application/pdf", file.name);
     })
   );
@@ -8180,10 +8311,10 @@ function renderSummarizerTool() {
       <div class="form-group">
         <label class="form-label" for="sumLength">Report depth</label>
         <select class="form-select" id="sumLength">
-          <option value="short">Short (up to 3 quotations)</option>
-          <option value="medium" selected>Medium (up to 6 quotations)</option>
-          <option value="long">Long (up to 10 quotations)</option>
-          <option value="detailed">Detailed (up to 24 quotations)</option>
+          <option value="short">Short</option>
+          <option value="medium" selected>Medium</option>
+          <option value="long">Long</option>
+          <option value="detailed">Detailed</option>
         </select>
       </div>
       <div class="form-group">
@@ -8215,14 +8346,19 @@ function renderSummarizerTool() {
     clearErrorSummary(toolConfigPanel);
     button.disabled = true;
     results.hidden = false;
-    results.textContent = "Reading and verifying quotations from the PDF…";
+    results.textContent = "Reading the PDF and checking its evidence…";
 
     try {
+      const scope = document.getElementById("sumScope").value;
+      const depth = document.getElementById("sumLength").value;
+      const cached = ["", "all", "*"].includes(scope.trim().toLowerCase()) && depth === "medium";
+      const id = await waitForWorkspace(source, cached ? "summary_ready" : "chat_ready", () => {
+        results.textContent = cached ? "The summary is being prepared…" : "The PDF is being indexed…";
+      });
       const fields = new FormData();
-      fields.append("file", source);
-      fields.append("page_range", document.getElementById("sumScope").value);
-      fields.append("depth", document.getElementById("sumLength").value);
-      const report = await requestGroundedPdf("/api/ai/grounded/report", fields);
+      fields.append("page_range", scope);
+      fields.append("depth", depth);
+      const report = await workspaceRequest("/" + id + "/report", { method: "POST", body: fields });
       if (state.currentPdfFile !== source) {
         results.textContent = "The active PDF changed. Generate a new report for this version.";
         return;
@@ -8234,15 +8370,6 @@ function renderSummarizerTool() {
       button.disabled = false;
     }
   });
-}
-
-async function requestGroundedPdf(path, fields) {
-  const response = await fetch(path, { method: "POST", body: fields });
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data) {
-    throw new Error(typeof data?.detail === "string" ? data.detail : "The PDF request could not be completed.");
-  }
-  return data;
 }
 
 function verifiedPageButton(page) {
@@ -8264,12 +8391,30 @@ function wireVerifiedPages(container, source) {
 }
 
 function renderGroundedReport(container, report, source) {
-  const coverage = `Reviewed ${report.pages_reviewed} of ${report.page_count} pages. `
-    + `${report.textless_pages.length} selected pages had no extractable text.`;
-  if (!report.sections.length) {
+  const ocrPages = report.ocr_pages?.length || 0;
+  const coverage = [
+    `Reviewed ${report.pages_reviewed} of ${report.page_count} pages.`,
+    ocrPages ? `Text was recognized from ${ocrPages} scanned page(s).` : "",
+    report.textless_pages.length ? `${report.textless_pages.length} selected page(s) could not be read.` : "",
+    report.evidence_pages?.length ? `Summary candidates cover ${report.evidence_pages.length} page(s). Findings cite ${report.findings_pages?.length || 0} page(s).` : "",
+  ].filter(Boolean).join(" ");
+  const findings = report.findings || [];
+  if (!findings.length && !report.sections.length) {
     container.textContent = `${coverage} No text could be verified for the report.`;
     return;
   }
+  const renderedFindings = findings.map(finding => {
+    const pages = [...new Set(finding.citations.map(citation => citation.page))];
+    return `
+      <p style="white-space: pre-wrap;">${escapeHtml(finding.text)} ${pages.map(verifiedPageButton).join(" ")}</p>
+      <details>
+        <summary>Source quotations</summary>
+        <ul>${finding.citations.map(citation => `
+          <li>${verifiedPageButton(citation.page)} “${escapeHtml(citation.quote)}”</li>
+        `).join("")}</ul>
+      </details>
+    `;
+  }).join("");
   const renderedSections = report.sections.map((section) => `
     <section>
       <h4>${escapeHtml(section.title)}</h4>
@@ -8281,14 +8426,20 @@ function renderGroundedReport(container, report, source) {
   container.innerHTML = `
     <h3>Document evidence report</h3>
     <p>${escapeHtml(coverage)}</p>
-    ${renderedSections}
+    ${findings.length ? renderedFindings : `<p>Plain-language explanation unavailable.</p>${renderedSections}`}
     <button type="button" class="btn-secondary" id="btnDownloadEvidenceReport">Download report</button>
   `;
   wireVerifiedPages(container, source);
   container.querySelector("#btnDownloadEvidenceReport").onclick = () => {
     const lines = ["Document evidence report", coverage];
-    for (const section of report.sections) {
-      lines.push("", section.title, ...section.citations.map(c => `Page ${c.page} — ${c.quote}`));
+    if (findings.length) {
+      for (const finding of findings) {
+        lines.push("", finding.text, ...finding.citations.map(c => `Page ${c.page} — ${c.quote}`));
+      }
+    } else {
+      for (const section of report.sections) {
+        lines.push("", section.title, ...section.citations.map(c => `Page ${c.page} — ${c.quote}`));
+      }
     }
     downloadBlob(new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" }), "document-evidence-report.txt");
   };
@@ -8331,6 +8482,11 @@ function selectChatPdf(file) {
   if (state.chatDocumentFile !== file) {
     state.chatDocumentFile = file;
     resetAiChat();
+  }
+  if (file) updateWorkspaceAiStatus(file, workspaceJob(file));
+  else {
+    const status = document.getElementById("chatProcessingState");
+    if (status) status.textContent = "";
   }
   const pill = document.getElementById("chatDocPill");
   if (pill) pill.textContent = file?.name || "No document";
@@ -8451,6 +8607,20 @@ function setupAiChatSystem() {
   }
 
   clearBtn?.addEventListener("click", resetAiChat);
+  document.getElementById("btnRetryPdfPreparation")?.addEventListener("click", async () => {
+    const file = state.currentPdfFile;
+    if (!file) return;
+    const job = workspaceJob(file);
+    if (!job.status) return;
+    try {
+      job.status = await workspaceRequest("/" + job.status.id + "/retry", { method: "POST" });
+      job.error = null;
+      void watchWorkspace(file, job);
+    } catch (error) {
+      job.error = error.message;
+      updateWorkspaceAiStatus(file, job);
+    }
+  });
 
   wirePromptChips();
 }
@@ -8531,10 +8701,15 @@ async function handleChatSubmit() {
   state.isAnswering = true;
 
   try {
-    const fields = new FormData();
-    fields.append("file", source);
-    fields.append("question", query);
-    const result = await requestGroundedPdf("/api/ai/grounded/ask", fields);
+    const overview = isWorkspaceOverview(query);
+    const id = await waitForWorkspace(source, overview ? "summary_ready" : "chat_ready", () => {
+      bubble.textContent = overview ? "The summary is being prepared…" : "The PDF is being indexed…";
+    });
+    const result = await workspaceRequest("/" + id + "/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: query }),
+    });
     if (!bubble.isConnected) return;
     if (state.currentPdfFile !== source) {
       bubble.textContent = "The active PDF changed. Ask your question again.";
@@ -8542,7 +8717,7 @@ async function handleChatSubmit() {
     }
     bubble.innerHTML = `
       <div class="stream-text" style="white-space: pre-wrap;">${escapeHtml(result.answer)}</div>
-      ${result.citations.map(citation => verifiedPageButton(citation.page)).join("")}
+      ${[...new Set(result.citations.map(citation => citation.page))].map(verifiedPageButton).join("")}
     `;
     wireVerifiedPages(bubble, source);
   } catch (error) {

@@ -7,8 +7,10 @@ and local-first PII redaction workflows.
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Literal, Optional
+from collections.abc import Callable
+from typing import Any, Literal, Optional, TypeVar
 
+import httpx
 from anyio import CapacityLimiter, to_process
 from fastapi import (
     APIRouter,
@@ -27,7 +29,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.analytics import analyze_pdf_document, compute_document_analytics
 from app.ai.chunking import extract_chunks_from_pdf_bytes
-from app.ai.embeddings import DEFAULT_EMBEDDING_DIM, DEFAULT_EMBEDDING_MODEL, get_embedding
+from app.ai.embeddings import get_embedding_with_metadata
 from app.ai.grounded import (
     GroundedAnswer,
     GroundedInputError,
@@ -114,7 +116,9 @@ def _resolve_ai_actor(
         user_info = auth.get_current_user_from_token(active_token)
         if user_info:
             return str(user_info.get("user_id") or user_info.get("email"))
-    if x_user_id:
+    from app.core.config import is_production
+
+    if x_user_id and not is_production():
         return x_user_id
     return None
 
@@ -123,7 +127,12 @@ def _resolve_ai_actor(
 _grounded_slots = CapacityLimiter(1)
 
 
-async def _run_grounded(operation, file: UploadFile, *args):
+GroundedResult = TypeVar("GroundedResult", GroundedAnswer, GroundedReport)
+
+
+async def _run_grounded(
+    operation: Callable[..., GroundedResult], file: UploadFile, *args: Any
+) -> GroundedResult:
     if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
         raise HTTPException(status_code=413, detail="The PDF exceeds the 30 MiB upload limit.")
     async with _grounded_slots:
@@ -134,6 +143,10 @@ async def _run_grounded(operation, file: UploadFile, *args):
             return await to_process.run_sync(operation, data, *args, cancellable=True)
         except GroundedInputError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        except httpx.HTTPError as error:
+            raise HTTPException(
+                503, "The document model service is unavailable. Retry shortly."
+            ) from error
 
 
 @router.post("/grounded/ask", response_model=GroundedAnswer)
@@ -169,12 +182,15 @@ async def ingest_document_for_rag(
     actor = _resolve_ai_actor(authorization, x_user_id, token)
     owner_id = actor or "demo_user"
 
-    pdf_bytes = await file.read()
+    pdf_bytes = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
+    if len(pdf_bytes) > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(413, "The PDF exceeds the 30 MiB upload limit.")
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
-    doc_id = f"doc_{sha256[:16]}"
+    scope = actor or "demo_user"
+    doc_id = "doc_" + hashlib.sha256(f"{scope}:{sha256}".encode()).hexdigest()[:32]
     filename = file.filename or "document.pdf"
 
     # Extract spatial chunks
@@ -183,7 +199,17 @@ async def ingest_document_for_rag(
         raise HTTPException(status_code=400, detail="No readable text found in document.")
 
     # Compute embeddings respecting allow_external_ai privacy gate (F13)
-    embeddings = [get_embedding(c.content, allow_external=allow_external_ai) for c in chunks]
+    results = [
+        get_embedding_with_metadata(
+            c.content, allow_external=allow_external_ai, allow_silent_fallback=True
+        )
+        for c in chunks
+    ]
+    spaces = {(r.model_name, r.dimension) for r in results}
+    if len(spaces) != 1:
+        raise HTTPException(503, "The embedding provider returned inconsistent vector spaces.")
+    model, dimension = next(iter(spaces))
+    embeddings = [r.vector for r in results]
 
     # Store in database
     store_document_and_chunks(
@@ -192,8 +218,8 @@ async def ingest_document_for_rag(
         owner_id=owner_id,
         filename=filename,
         sha256=sha256,
-        embedding_model=DEFAULT_EMBEDDING_MODEL,
-        embedding_dim=DEFAULT_EMBEDDING_DIM,
+        embedding_model=model,
+        embedding_dim=dimension,
         chunks=chunks,
         embeddings=embeddings,
         allow_external_ai=allow_external_ai,
@@ -208,7 +234,7 @@ async def ingest_document_for_rag(
         "filename": filename,
         "owner_id": owner_id,
         "chunks_indexed": len(chunks),
-        "embedding_model": DEFAULT_EMBEDDING_MODEL,
+        "embedding_model": model,
         "allow_external_ai": allow_external_ai,
     }
 
@@ -569,16 +595,17 @@ async def summarize_file_endpoint(
     allow_external_ai: bool = Form(False),
 ) -> SummarizeResponse:
     """Uploads a PDF directly and generates a multi-tier summary with structured insights."""
-    import time
-
     pdf_bytes = await file.read()
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
-    sha256 = hashlib.sha256(pdf_bytes).hexdigest()
-    doc_id = f"doc_{sha256[:16]}"
-    purge_expired_transient_ai_data()
-    _TRANSIENT_PDF_STORE[doc_id] = {"bytes": pdf_bytes, "created_at": time.time()}
+    try:
+        from app.ai.grounded import _open_pdf, _page_numbers
+
+        with _open_pdf(pdf_bytes) as pdf:
+            _page_numbers(page_range or "all", len(pdf))
+    except GroundedInputError as error:
+        raise HTTPException(422, str(error)) from error
 
     return summarize_pdf_document(
         pdf_bytes=pdf_bytes,
@@ -635,9 +662,17 @@ async def ingest_multi_format_endpoint(
 )
 async def download_ingested_pdf_endpoint(
     document_id: str,
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
+    token: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ) -> Response:
     """Returns the synthesized or ingested viewable PDF bytes."""
+    indexed = db.get(AIDocument, document_id)
+    if indexed is not None and indexed.owner_id != "demo_user":
+        actor = _resolve_ai_actor(authorization, x_user_id, token)
+        if actor != indexed.owner_id:
+            raise HTTPException(404, "Document PDF stream not found or expired.")
     purge_expired_transient_ai_data()
     item = _TRANSIENT_PDF_STORE.get(document_id)
     if not item or not item.get("bytes"):
@@ -648,7 +683,7 @@ async def download_ingested_pdf_endpoint(
         media_type="application/pdf",
         headers={
             "Content-Disposition": f"inline; filename={document_id}.pdf",
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "private, no-store",
         },
     )
 

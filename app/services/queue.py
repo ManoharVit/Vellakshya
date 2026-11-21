@@ -29,7 +29,11 @@ from app.services.sandbox import (
 
 logger = logging.getLogger("vellakshya.queue")
 
-ARTIFACTS_DIR = Path(__file__).resolve().parent.parent / "data" / "job_artifacts"
+ARTIFACTS_DIR = Path(
+    os.environ.get(
+        "JOB_ARTIFACTS_DIR", str(Path(__file__).resolve().parents[2] / "data" / "job_artifacts")
+    )
+)
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_JOB_TTL_SECONDS = 86400  # 24 hours retention TTL (F12)
@@ -86,6 +90,7 @@ class JobInfo:
     metrics: dict[str, Any] = field(default_factory=dict)
     error: Optional[str] = None
     owner_id: str = "anonymous"
+    parameters: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -106,7 +111,7 @@ class JobQueue:
         self.client: redis.Redis = self._init_redis_client()
         self._worker_task: Optional[asyncio.Task] = None
         self._is_running: bool = False
-        self._input_cache: dict[str, bytes] = {}  # In-memory transient buffer for input payloads
+        self._last_recovery = 0.0
 
     def _init_redis_client(self) -> redis.Redis:
         """
@@ -128,8 +133,9 @@ class JobQueue:
     def start_worker(self):
         """Starts the background worker queue processor."""
         if not self._is_running:
+            loop = asyncio.get_running_loop()
+            self._worker_task = loop.create_task(self._process_queue_loop())
             self._is_running = True
-            self._worker_task = asyncio.create_task(self._process_queue_loop())
             logger.info("Vellakshya Job Queue worker started.")
 
     async def stop_worker(self):
@@ -147,6 +153,9 @@ class JobQueue:
         return f"job:{job_id}"
 
     def _save_job_state(self, job: JobInfo):
+        previous = self.get_job(job.id)
+        if previous and previous.status == "cancelled" and job.status != "cancelled":
+            return
         key = self._job_key(job.id)
         raw_data = json.dumps(job.to_dict())
         self.client.set(key, raw_data, ex=DEFAULT_JOB_TTL_SECONDS)
@@ -185,7 +194,8 @@ class JobQueue:
             params = {}
 
         job_id = str(uuid.uuid4())
-        base_name = Path(filename).stem
+        base_name = Path(filename).name.replace("\\", "_").replace("/", "_")
+        base_name = Path(base_name).stem or "document"
 
         # Determine target output filename
         if task in ("html_fixed", "html_semantic"):
@@ -212,10 +222,14 @@ class JobQueue:
             media_type=media_type,
             created_at=time.time(),
             owner_id=owner_id,
+            parameters=params,
         )
 
-        # Cache input bytes for worker execution
-        self._input_cache[job_id] = pdf_bytes
+        # Inputs must be available to a separate process/container sharing this volume.
+        input_dir = ARTIFACTS_DIR / job_id
+        input_dir.mkdir(parents=True, exist_ok=True)
+        input_file = input_dir / "input.pdf"
+        input_file.write_bytes(pdf_bytes)
 
         # Store initial job state in Redis
         self._save_job_state(job)
@@ -232,6 +246,9 @@ class JobQueue:
     async def _process_queue_loop(self):
         while self._is_running:
             try:
+                if time.monotonic() - self._last_recovery > 45:
+                    self._last_recovery = time.monotonic()
+                    self._recover_jobs()
                 # Non-blocking pop from queue
                 raw_item = self.client.rpop("jobs:queue")
                 if not raw_item:
@@ -245,7 +262,7 @@ class JobQueue:
                 params = item.get("params", {})
 
                 job = self.get_job(job_id)
-                if not job or job.status == "cancelled":
+                if not job or job.status not in {"queued", "processing"}:
                     continue
 
                 # Execute job in sandbox
@@ -257,20 +274,35 @@ class JobQueue:
                 logger.error("Queue loop error: %s", err, exc_info=True)
                 await asyncio.sleep(0.5)
 
+    def _recover_jobs(self):
+        for job in self.list_jobs(limit=1000):
+            if job.status in {"queued", "processing"} and not self.client.exists(
+                f"job:lease:{job.id}"
+            ):
+                self.client.lpush(
+                    "jobs:queue", json.dumps({"job_id": job.id, "params": job.parameters})
+                )
+
     async def _execute_job(self, job: JobInfo, params: dict[str, Any]):
+        lock = f"job:lease:{job.id}"
+        lease = str(uuid.uuid4())
+        if not self.client.set(lock, lease, nx=True, ex=40):
+            return
         job.status = "processing"
         job.stage = "sandbox_initializing"
         job.progress = 15
         job.started_at = time.time()
         self._save_job_state(job)
 
-        pdf_bytes = self._input_cache.pop(job.id, None)
+        input_file = ARTIFACTS_DIR / job.id / "input.pdf"
+        pdf_bytes = input_file.read_bytes() if input_file.is_file() else None
         if not pdf_bytes:
             job.status = "failed"
             job.stage = "failed"
             job.error = "Input payload expired or unavailable."
             job.completed_at = time.time()
             self._save_job_state(job)
+            self.client.delete(lock)
             return
 
         try:
@@ -291,6 +323,11 @@ class JobQueue:
             job.progress = 85
             self._save_job_state(job)
 
+            # A cancellation must not be overwritten by a late worker result.
+            current = self.get_job(job.id)
+            if current and current.status == "cancelled":
+                return
+
             # Persist output artifact
             artifact_dir = ARTIFACTS_DIR / job.id
             artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -308,6 +345,13 @@ class JobQueue:
             self._save_job_state(job)
             logger.info("Job %s succeeded in %.2f ms", job.id, job.duration_ms)
 
+        except asyncio.CancelledError:
+            current = self.get_job(job.id)
+            if current and current.status != "cancelled":
+                job.status, job.stage = "queued", "queued"
+                self._save_job_state(job)
+                self.client.lpush("jobs:queue", json.dumps({"job_id": job.id, "params": params}))
+            raise
         except SandboxTimeoutError as err:
             job.status = "failed"
             job.stage = "timeout"
@@ -340,6 +384,13 @@ class JobQueue:
             self._save_job_state(job)
             logger.error("Job %s unhandled error: %s", job.id, err, exc_info=True)
 
+        finally:
+            current = self.get_job(job.id)
+            if current and current.status in {"succeeded", "failed", "cancelled"}:
+                input_file.unlink(missing_ok=True)
+            if self.client.get(lock) == lease.encode():
+                self.client.delete(lock)
+
     def get_job_artifact(self, job_id: str) -> Optional[tuple[bytes, str, str]]:
         job = self.get_job(job_id)
         if not job or job.status != "succeeded":
@@ -362,7 +413,7 @@ class JobQueue:
         job.stage = "cancelled"
         job.completed_at = time.time()
         self._save_job_state(job)
-        self._input_cache.pop(job_id, None)
+        (ARTIFACTS_DIR / job_id / "input.pdf").unlink(missing_ok=True)
         return True
 
 

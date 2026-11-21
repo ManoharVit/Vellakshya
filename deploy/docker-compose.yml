@@ -55,7 +55,7 @@ services:
       context: ..
       dockerfile: deploy/sandbox/Dockerfile
     container_name: vellakshya-worker
-    entrypoint: ["python3", "-c", "import asyncio; from app.services.queue import queue_instance; queue_instance.start_worker(); asyncio.get_event_loop().run_forever()"]
+    entrypoint: ["python3", "-m", "app.worker.queue_runner"]
     environment:
       - REDIS_URL=redis://redis:6379/0
     depends_on:

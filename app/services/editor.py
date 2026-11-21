@@ -10,6 +10,134 @@ from typing import Optional
 import fitz  # PyMuPDF
 
 
+class PdfEditError(ValueError):
+    """The requested edit cannot be made without clipping or corrupting page content."""
+
+
+def _writing_font(page, text, preferred="helv"):
+    import hashlib
+    import os
+    from pathlib import Path
+
+    if all(ord(c) < 256 or c in "\n\r\t" for c in text):
+        return preferred, fitz.Font(preferred)
+    paths = [
+        os.getenv("PDF_UNICODE_FONT", ""),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Kohinoor.ttc",
+    ]
+    for path in paths:
+        if path and Path(path).is_file():
+            font = fitz.Font(fontfile=path)
+            if all(c.isspace() or font.has_glyph(ord(c)) for c in text):
+                name = "VellaUnicode" + hashlib.sha256(font.buffer).hexdigest()[:8]
+                page.insert_font(fontname=name, fontbuffer=font.buffer)
+                return name, font
+    raise PdfEditError("A font covering these characters is required. Configure PDF_UNICODE_FONT.")
+
+
+def _wrapped_lines(text, font, size, width):
+    lines = []
+    for paragraph in text.split("\n"):
+        line = ""
+        for word in paragraph.split():
+            trial = (line + " " + word).strip()
+            if font.text_length(trial, fontsize=size) > width and line:
+                lines.append(line)
+                line = word
+            else:
+                line = trial
+            if font.text_length(line, fontsize=size) > width:
+                raise PdfEditError(
+                    "A word is wider than the text area. Choose a wider area or smaller font."
+                )
+        lines.append(line)
+    return lines
+
+
+def _expand_text_space(page, start, amount, left, right):
+    """Move simple text below an expanding line; refuse graphics/table reconstruction."""
+    if amount <= 0:
+        return
+    region = fitz.Rect(left, start, right, page.rect.height - 54)
+    if page.get_images() or page.get_drawings():
+        raise PdfEditError(
+            "This expansion needs layout reconstruction around graphics or tables. Convert to Word for that edit."
+        )
+    records = []
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0 or not fitz.Rect(block["bbox"]).intersects(region):
+            continue
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                rect = fitz.Rect(span["bbox"])
+                if rect.y0 < start or rect.y0 >= page.rect.height - 54:
+                    continue
+                if rect.y1 + amount > page.rect.height - 54:
+                    raise PdfEditError(
+                        "The expanded paragraph would overlap the footer. Convert to Word to repaginate this layout."
+                    )
+                records.append(span)
+    for span in records:
+        page.add_redact_annot(fitz.Rect(span["bbox"]), fill=None)
+    if records:
+        page.apply_redactions(images=0, graphics=0)
+    for span in records:
+        color = span.get("color", 0)
+        rgb = ((color >> 16 & 255) / 255, (color >> 8 & 255) / 255, (color & 255) / 255)
+        font_name, _ = _writing_font(
+            page, span["text"], _map_to_standard_pdf_font(span["font"], span.get("flags", 0))
+        )
+        page.insert_text(
+            (span["origin"][0], span["origin"][1] + amount),
+            span["text"],
+            fontname=font_name,
+            fontsize=span["size"],
+            color=rgb,
+        )
+
+
+def _restore_simple_reading_order(page):
+    """Rebuild text order only for plain Base-14 pages; retain original geometry."""
+    if page.get_images() or page.get_drawings() or list(page.widgets()) or list(page.annots()):
+        return
+    spans = [
+        span
+        for b in page.get_text("dict")["blocks"]
+        for line in b.get("lines", [])
+        for span in line["spans"]
+        if span["text"].strip()
+    ]
+    permitted = {
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+        "Times-Roman",
+        "Times-Bold",
+        "Times-Italic",
+        "Times-BoldItalic",
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+    }
+    if not spans or any(span["font"] not in permitted for span in spans):
+        return
+    page.add_redact_annot(page.rect, fill=None)
+    page.apply_redactions(images=0, graphics=0)
+    for span in sorted(spans, key=lambda span: (round(span["origin"][1], 1), span["origin"][0])):
+        c = span["color"]
+        page.insert_text(
+            span["origin"],
+            span["text"],
+            fontsize=span["size"],
+            fontname=_map_to_standard_pdf_font(span["font"], span.get("flags", 0)),
+            color=((c >> 16 & 255) / 255, (c >> 8 & 255) / 255, (c & 255) / 255),
+        )
+
+
 def hex_to_rgb(hex_str: str) -> tuple[float, float, float]:
     """Converts #RRGGBB or #RGB to (r, g, b) normalized 0.0 to 1.0."""
     clean = hex_str.lstrip("#").strip()
@@ -475,27 +603,32 @@ def replace_text_batch(
                 else:
                     origin_y = r.y1 - (r.height * 0.15)
 
+                final_font, measured_font = _writing_font(page, replacement, final_font)
                 w_orig = r.width
                 w_new = (
-                    fitz.get_text_length(replacement, fontname=final_font, fontsize=final_fs)
+                    measured_font.text_length(replacement, fontsize=final_fs)
                     if replacement
                     else 0.0
                 )
 
-                # Margin check: if replacement overflows page margin, shrink font down (limit >= 85%)
+                flow_lines = []
                 if r.x0 + w_new > max_allowed_x and replacement:
-                    scale_factor = max(0.85, (max_allowed_x - r.x0) / max(1.0, w_new))
-                    if scale_factor < 1.0:
-                        final_fs = max(7.0, round(final_fs * scale_factor, 2))
-                        w_new = fitz.get_text_length(
-                            replacement, fontname=final_font, fontsize=final_fs
+                    if any(
+                        fitz.Rect(word[:4]).y0 < r.y1
+                        and fitz.Rect(word[:4]).y1 > r.y0
+                        and not r.intersects(fitz.Rect(word[:4]))
+                        for word in page_words
+                    ):
+                        raise PdfEditError(
+                            "This inline expansion needs paragraph reconstruction. Select the complete line or convert to Word."
                         )
-
-                    if r.x0 + w_new > max_allowed_x:
-                        overflow_pt = round((r.x0 + w_new) - max_allowed_x, 1)
-                        collision_warnings.append(
-                            f"Replacement '{replacement}' is {overflow_pt} pt wider than available space on line (page {idx})."
-                        )
+                    flow_lines = _wrapped_lines(
+                        replacement, measured_font, final_fs, max_allowed_x - r.x0
+                    )
+                    _expand_text_space(
+                        page, r.y1, (len(flow_lines) - 1) * final_fs * 1.35, r.x0, max_allowed_x
+                    )
+                    w_new = r.width
 
                 delta = max(0.0, w_new - w_orig)
                 fill_col = (
@@ -514,6 +647,7 @@ def replace_text_batch(
                         "origin_y": origin_y,
                         "fill": fill_col,
                         "w_new": w_new,
+                        "flow_lines": flow_lines,
                     }
                 )
 
@@ -540,6 +674,8 @@ def replace_text_batch(
                 )
                 redactions.append((r, m["fill"]))
                 total_replaced += 1
+                if m["flow_lines"]:
+                    continue
                 if replacement:
                     insert_pt = fitz.Point(r.x0 + shift, m["origin_y"])
                     insertions.append(
@@ -564,7 +700,10 @@ def replace_text_batch(
                     )
                     and prev["rect"].x1 <= w[0] + 2.0
                 )
-                if shift > 0.5:
+                same_line = any(
+                    abs(m["origin_y"] - (w[3] - 2)) < max(8, m["fs"]) for m in match_data
+                )
+                if shift > 0.5 or same_line:
                     w_s = _find_matching_span(w_rect, spans) if spans else None
                     w_font = (
                         _map_to_standard_pdf_font(w_s.get("font", ""), w_s.get("flags", 0))
@@ -598,24 +737,42 @@ def replace_text_batch(
                 page.add_redact_annot(r, fill=fill_col)
             page.apply_redactions()
 
+            for m in match_data:
+                for line_no, line_text in enumerate(m["flow_lines"]):
+                    page.insert_text(
+                        (m["rect"].x0, m["origin_y"] + line_no * m["fs"] * 1.35),
+                        line_text,
+                        fontname=m["font"],
+                        fontsize=m["fs"],
+                        color=m["color"],
+                    )
+
             # Sort insertions in natural reading order (top-to-bottom, left-to-right)
             insertions.sort(key=lambda item: (round(item[0].y, 1), item[0].x))
 
-            # Insert replacement and shifted words
-            for pt, text_to_insert, f_font, f_size, f_col, w_len in insertions:
+            lines = []
+            for item in insertions:
+                if lines and abs(lines[-1][0].y - item[0].y) < 1 and lines[-1][2:5] == item[2:5]:
+                    previous = lines[-1]
+                    gap = item[0].x - (previous[0].x + previous[5])
+                    join = " " if gap > 0.5 else ""
+                    text = previous[1] + join + item[1]
+                    font = (
+                        fitz.Font(previous[2])
+                        if not previous[2].startswith("VellaUnicode")
+                        else measured_font
+                    )
+                    width = font.text_length(text, fontsize=previous[3])
+                    lines[-1] = (*previous[:1], text, *previous[2:5], width)
+                else:
+                    lines.append(item)
+            for pt, text_to_insert, f_font, f_size, f_col, w_len in lines:
+                if pt.x + w_len > max_allowed_x + 1:
+                    raise PdfEditError(
+                        "The replacement overlaps the right margin. Use a complete-line replacement or convert to Word."
+                    )
                 page.insert_text(pt, text_to_insert, fontname=f_font, fontsize=f_size, color=f_col)
-
-                if text_to_insert == replacement:
-                    new_bbox = fitz.Rect(pt.x, pt.y - f_size, pt.x + w_len, pt.y + 2.0)
-                    intersecting = [
-                        w
-                        for w in page.get_text("words")
-                        if fitz.Rect(w[:4]).intersects(new_bbox) and w[4] not in replacement.split()
-                    ]
-                    if intersecting:
-                        collision_warnings.append(
-                            f"Collision detected on page {idx}: replacement '{replacement}' intersects neighboring text '{intersecting[0][4]}'."
-                        )
+            _restore_simple_reading_order(page)
 
             if is_single:
                 break
@@ -692,25 +849,44 @@ def insert_text_block(
     Inserts a custom text block at a specified (x, y) coordinate on page_num (1-indexed).
     Optionally draws a clean background fill rectangle behind the text.
     """
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    if 1 <= page_num <= len(doc):
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        if not 1 <= page_num <= len(doc) or font_size <= 0:
+            raise PdfEditError("Choose an existing page and a positive font size.")
         page = doc[page_num - 1]
-        pt = fitz.Point(x, y)
-
-        # If background fill requested, draw a clean background box first
-        if bg_fill_color is not None:
-            text_lines = text.split("\n")
-            max_line_len = max(len(l) for l in text_lines) if text_lines else 1
-            box_w = max_line_len * font_size * 0.65 + 10
-            box_h = len(text_lines) * font_size * 1.35 + 6
-            bg_rect = fitz.Rect(x - 4, y - font_size - 2, x + box_w, y - font_size + box_h)
-            page.draw_rect(bg_rect, color=bg_fill_color, fill=bg_fill_color)
-
-        page.insert_text(pt, text, fontsize=font_size, color=color)
-
-    out_bytes = doc.tobytes()
-    doc.close()
-    return out_bytes
+        if not 0 <= x < page.rect.width - 36 or not 0 <= y <= page.rect.height:
+            raise PdfEditError("Choose a text position inside the page margins.")
+        font_name, font = _writing_font(page, text)
+        lines = _wrapped_lines(text, font, font_size, page.rect.width - 36 - x)
+        index, baseline = page_num - 1, max(font_size, y)
+        for line in lines:
+            while True:
+                page = doc[index]
+                box = fitz.Rect(
+                    x, baseline - font_size * 1.1, page.rect.width - 36, baseline + font_size * 0.3
+                )
+                obstacles = [
+                    fitz.Rect(b[:4])
+                    for b in page.get_text("blocks")
+                    if fitz.Rect(b[:4]).intersects(box)
+                ]
+                if box.y1 <= page.rect.height - 36 and not obstacles:
+                    break
+                if obstacles:
+                    baseline = max(b.y1 for b in obstacles) + font_size * 1.2
+                if baseline + font_size * 0.3 > page.rect.height - 36:
+                    index += 1
+                    if index == len(doc):
+                        doc.new_page(width=page.rect.width, height=page.rect.height)
+                    baseline = 54
+            font_name, _ = _writing_font(page, line)
+            if bg_fill_color is not None:
+                page.draw_rect(box, color=bg_fill_color, fill=bg_fill_color)
+            page.insert_text(
+                (x, baseline), line, fontname=font_name, fontsize=font_size, color=color
+            )
+            baseline += font_size * 1.35
+        doc.subset_fonts()
+        return doc.tobytes(deflate=True, garbage=4)
 
 
 def whiteout_area(

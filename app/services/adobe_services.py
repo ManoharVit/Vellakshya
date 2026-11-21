@@ -79,7 +79,8 @@ class AdobePdfServicesClient:
         # Enterprise cloud processing placeholder for licensed installations
         return None, {
             "engine": "adobe-pdf-services",
-            "status": "configured_offline",
+            "status": "unavailable",
+            "reason": "Adobe cloud conversion is not implemented in this installation.",
             "fallback_recommended": True,
         }
 

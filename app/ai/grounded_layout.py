@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 
 import pymupdf as fitz
 
@@ -39,6 +40,7 @@ class Passage:
     heading: str = ""
     cells: tuple[TableCell, ...] = ()
     top: float = 0
+    heading_size: float = 0
 
     @property
     def in_example(self) -> bool:
@@ -69,7 +71,7 @@ def normalize(text: str) -> str:
 
 
 def _midpoint(rect: fitz.Rect) -> fitz.Point:
-    return (rect.tl + rect.br) / 2
+    return fitz.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
 
 
 def _hidden_regions(spans: list[dict], paths: list[dict]) -> list[fitz.Rect]:
@@ -124,7 +126,7 @@ def _simple_lines(page: fitz.Page, spans: list[dict]) -> list[_Line] | None:
         if value != trace_text:
             return None
         lines.append(_Line(value, rect, span["size"]))
-    return sorted(lines, key=lambda line: (line.rect.y0, line.rect.x0))
+    return lines  # Preserve PDF block order; sorting rows interleaves multi-column paragraphs.
 
 
 def _lines(page: fitz.Page, hidden: list[fitz.Rect], table_regions: list[fitz.Rect]) -> list[_Line]:
@@ -141,7 +143,7 @@ def _lines(page: fitz.Page, hidden: list[fitz.Rect], table_regions: list[fitz.Re
             value = normalize("".join(span["text"] for span in spans))
             if value:
                 lines.append(_Line(value, rect, max(span["size"] for span in spans)))
-    return sorted(lines, key=lambda line: (line.rect.y0, line.rect.x0))
+    return lines  # Preserve PDF block order; sorting rows interleaves multi-column paragraphs.
 
 
 def _sentences(paragraph: str) -> list[str]:
@@ -160,8 +162,9 @@ def _text_passages(page_number: int, lines: list[_Line]) -> list[Passage]:
         return []
     body_size = Counter(round(line.size, 1) for line in lines).most_common(1)[0][0]
     heading = ""
+    heading_size = 0.0
     paragraph: list[_Line] = []
-    passages = []
+    passages: list[Passage] = []
 
     def flush() -> None:
         if paragraph:
@@ -171,7 +174,9 @@ def _text_passages(page_number: int, lines: list[_Line]) -> list[Passage]:
                 complete = " ".join(unit for unit in units if _SENTENCE_END.search(unit))
                 units = [complete] if complete else []
             passages.extend(
-                Passage(page_number, unit, heading, top=paragraph[0].rect.y0)
+                Passage(
+                    page_number, unit, heading, top=paragraph[0].rect.y0, heading_size=heading_size
+                )
                 for unit in units
                 if unit
             )
@@ -186,9 +191,14 @@ def _text_passages(page_number: int, lines: list[_Line]) -> list[Passage]:
         if is_heading:
             flush()
             heading = line.text
+            heading_size = line.size
             # Preserve readable standalone headings as direct answer candidates.
             if not _FAQ.match(heading):
-                passages.append(Passage(page_number, line.text, heading, top=line.rect.y0))
+                passages.append(
+                    Passage(
+                        page_number, line.text, heading, top=line.rect.y0, heading_size=heading_size
+                    )
+                )
             continue
         if paragraph:
             previous = paragraph[-1]
@@ -228,8 +238,19 @@ def _stacked_rows(paths: list[dict]) -> Iterator[tuple[fitz.Rect, int]]:
             yield chain[0] | chain[-1], len(chain)
 
 
-def _find_tables(page: fitz.Page, paths: list[dict]):
-    ruled = page.find_tables(paths=paths).tables
+def _find_tables(page: fitz.Page, paths: list[dict]) -> Iterator[Any]:
+    horizontal = vertical = 0
+    for path in paths:
+        for item in path["items"]:
+            if item[0] == "l":
+                a, b = item[1:3]
+                horizontal += int(abs(a.y - b.y) < 1 and abs(a.x - b.x) > 40)
+                vertical += int(abs(a.x - b.x) < 1 and abs(a.y - b.y) > 15)
+            elif item[0] == "re" and path["type"] in {"s", "fs"}:
+                horizontal += 2
+                vertical += 2
+    # Avoid costly character-grid construction on prose-only pages.
+    ruled = page.find_tables(paths=paths).tables if horizontal >= 3 and vertical >= 2 else []
     yield from ruled
     for rect, row_count in _stacked_rows(paths):
         if any(fitz.Rect(table.bbox).intersects(rect) for table in ruled):
@@ -306,9 +327,69 @@ def page_passages(page: fitz.Page) -> list[Passage]:
     return text + tables
 
 
-def verify_passage(pdf: fitz.Document, passage: Passage, verified_pages: dict[int, str]) -> bool:
+def summary_passages(page: fitz.Page, base: Sequence[Passage]) -> list[Passage]:
+    """Keep connected sentences in the original block and omit worked examples."""
+    hidden = _hidden_regions(page.get_texttrace(), page.get_drawings())
+    lines = _lines(page, hidden, [])
+    example_ranges: list[tuple[float, float]] = []
+    for index, line in enumerate(lines):
+        if _EXAMPLE_HEADING.match(line.text):
+            end = next(
+                (
+                    next_line.rect.y0
+                    for next_line in lines[index + 1 :]
+                    if next_line.size >= line.size
+                ),
+                float("inf"),
+            )
+            example_ranges.append((line.rect.y0, end))
+
+    def within_example(y: float) -> bool:
+        return any(start - 0.1 <= y < end for start, end in example_ranges)
+
+    blocks = page.get_text("blocks", flags=fitz.TEXTFLAGS_BLOCKS & ~fitz.TEXT_PRESERVE_IMAGES)
+    passages: list[Passage] = [p for p in base if not within_example(p.top)]
+    for x0, y0, x1, y1, text, _, kind in blocks:
+        if kind != 0 or within_example(y0):
+            continue
+        if any(rect.intersects(fitz.Rect(x0, y0, x1, y1)) for rect in hidden):
+            continue
+        block_lines = [normalize(line) for line in text.splitlines() if normalize(line)]
+        value = " ".join(block_lines)
+        if len(block_lines) == 1 and 4 <= len(value.split()) <= 15:
+            if re.match(r"\s*(?:[\x13\x17•✓]|\d+[.)]\s)", text):
+                passages.append(Passage(page.number + 1, value, value, top=y0))
+        if len(block_lines) > 1 and len(value.split()) >= 10:
+            heading = (
+                block_lines[0]
+                if len(block_lines[0]) <= 75 and len(block_lines[0].split()) < 8
+                else ""
+            )
+            passages.extend(
+                Passage(page.number + 1, sentence, heading, top=y0)
+                for sentence in _sentences(value)
+                if 30 <= len(sentence) <= 650
+            )
+    return passages
+
+
+def verify_passage(
+    pdf: fitz.Document,
+    passage: Passage,
+    verified_pages: dict[int, str],
+    text_pages: dict[int, Any] | None = None,
+) -> bool:
     page = pdf[passage.page - 1]
     if passage.cells:
+        if text_pages is not None:
+            if passage.page not in text_pages:
+                text_pages[passage.page] = page.get_textpage()
+            textpage = text_pages[passage.page]
+            return all(
+                normalize(textpage.extractTextbox(fitz.Rect(cell.header_rect))) == cell.header
+                and normalize(textpage.extractTextbox(fitz.Rect(cell.rect))) == cell.text
+                for cell in passage.cells
+            )
         return all(
             normalize(page.get_text("text", clip=fitz.Rect(cell.header_rect))) == cell.header
             and normalize(page.get_text("text", clip=fitz.Rect(cell.rect))) == cell.text

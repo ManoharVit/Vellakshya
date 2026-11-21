@@ -351,24 +351,9 @@ def parse_page_range(range_str: Optional[str], total_pages: int) -> set[int]:
     Parses strings like '1-3, 5, 8-10' into 1-based page indices.
     If range_str is empty, 'all', or None, returns all page indices.
     """
-    if not range_str or range_str.strip().lower() in ("all", "*", ""):
-        return set(range(1, total_pages + 1))
+    from app.ai.grounded import _page_numbers
 
-    pages: set[int] = set()
-    parts = [p.strip() for p in range_str.split(",") if p.strip()]
-    for p in parts:
-        if "-" in p:
-            sub = [s.strip() for s in p.split("-") if s.strip()]
-            if len(sub) == 2 and sub[0].isdigit() and sub[1].isdigit():
-                start, end = int(sub[0]), int(sub[1])
-                for idx in range(max(1, start), min(total_pages, end) + 1):
-                    pages.add(idx)
-        elif p.isdigit():
-            idx = int(p)
-            if 1 <= idx <= total_pages:
-                pages.add(idx)
-
-    return pages or set(range(1, total_pages + 1))
+    return set(_page_numbers(range_str or "all", total_pages))
 
 
 def compute_readability(words: list[str], sentences: list[str]) -> dict[str, Any]:

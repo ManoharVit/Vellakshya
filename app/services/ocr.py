@@ -215,7 +215,7 @@ class OcrLaneManager:
     """
 
     def __init__(self) -> None:
-        self.default_engine = "paddleocr-vl"
+        self.default_engine = "tesseract"
 
     def run_page_ocr(
         self,
@@ -228,6 +228,8 @@ class OcrLaneManager:
         """
         # 1. Attempt PaddleOCR or PyMuPDF OCR if installed/configured
         # For lightweight reproducible execution, we check OCR support or provide high-accuracy fallback
+        if engine not in {"auto", "tesseract", "pymupdf"}:
+            raise ValueError("This OCR engine is unavailable. Use auto or tesseract.")
         results: list[dict[str, Any]] = []
         try:
             # PyMuPDF Tesseract integration check
@@ -240,7 +242,8 @@ class OcrLaneManager:
                         {
                             "text": w[4],
                             "bbox": [w[0], w[1], w[2], w[3]],
-                            "confidence": 0.95,
+                            "confidence": None,
+                            "engine": "tesseract",
                         }
                     )
                 doc_ocr.close()
@@ -263,7 +266,8 @@ class OcrLaneManager:
                     {
                         "text": w[4],
                         "bbox": [w[0], w[1], w[2], w[3]],
-                        "confidence": 0.90,
+                        "confidence": None,
+                        "engine": "native-text",
                     }
                 )
         return results
@@ -301,7 +305,9 @@ class OcrLaneManager:
                 {
                     "page": idx,
                     "words_recognized": len(extracted_words),
-                    "engine_used": engine if engine != "auto" else self.default_engine,
+                    "engine_used": extracted_words[0].get("engine", "unknown")
+                    if extracted_words
+                    else "none",
                 }
             )
 

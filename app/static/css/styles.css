@@ -4600,10 +4600,21 @@ a:focus-visible {
 
 .chat-doc-info {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+
+#chatProcessingState {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+#chatProcessingState:empty {
+  display: none;
 }
 
 .chat-doc-pill {

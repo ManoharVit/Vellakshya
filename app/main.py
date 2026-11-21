@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
+import anyio
 import fitz
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,8 +20,11 @@ from fastapi.staticfiles import StaticFiles
 
 try:
     from app.ai.router import router as ai_router
+    from app.ai.workspace_documents import router as workspace_ai_router
+    from app.ai.workspace_documents import run_workspace_worker
 except (ImportError, ModuleNotFoundError):
     ai_router = None
+    workspace_ai_router = None
 from app.api.collaboration_ws import router as collaboration_ws_router
 from app.api.v2_documents import router as v2_documents_router
 from app.core.config import STATIC_DIR, config
@@ -45,9 +49,19 @@ async def lifespan(app: FastAPI):
     Application lifecycle manager (Starlette 1.x & FastAPI 0.140+ standard).
     Starts the background worker queue processor upon launch and gracefully terminates upon shutdown.
     """
+    from app.models.db import init_db
+
+    init_db()
     queue_instance.start_worker()
     try:
-        yield
+        async with anyio.create_task_group() as tasks:
+            if workspace_ai_router is not None:
+                tasks.start_soon(run_workspace_worker, "indexing")
+                tasks.start_soon(run_workspace_worker, "summarizing")
+            try:
+                yield
+            finally:
+                tasks.cancel_scope.cancel()
     finally:
         await queue_instance.stop_worker()
 
@@ -58,6 +72,12 @@ app = FastAPI(
     description="Full-featured PDF Workstation with Adobe Acrobat Pro capabilities and PDF-to-HTML conversion",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(editor.PdfEditError)
+async def unsupported_pdf_edit(request: Request, error: editor.PdfEditError):
+    return JSONResponse(status_code=422, content={"detail": str(error)})
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -78,7 +98,11 @@ async def add_no_cache_header(request: Request, call_next):
     ):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     path = request.url.path
-    if path == "/" or path.endswith((".js", ".css", ".html")):
+    if (
+        path == "/"
+        or path.startswith("/api/ai/workspace-documents")
+        or path.endswith((".js", ".css", ".html"))
+    ):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -89,6 +113,8 @@ app.include_router(v2_documents_router)
 app.include_router(collaboration_ws_router)
 if ai_router is not None:
     app.include_router(ai_router)
+if workspace_ai_router is not None:
+    app.include_router(workspace_ai_router)
 
 
 def make_attachment_filename(source_filename: Optional[str], suffix: str, ext: str = "pdf") -> str:

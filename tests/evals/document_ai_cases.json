@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "notes": "Human-authored regression facts. These documents have been used during development and are not an independent held-out test set. Add unseen documents and frozen source/page oracles before assessing generalization. PDF files are supplied locally and are not included in Git.",
+  "documents": [
+    {"file": "1785183475584.pdf", "cases": [
+      {"question": "What are required qualifications?", "facts": [
+        {"page":2,"answer_fragment":"Master’s or Ph.D.","source_fragment":"Master’s or Ph.D."},
+        {"page":2,"answer_fragment":"Minimum 5+ years","source_fragment":"Minimum 5+ years"},
+        {"page":2,"answer_fragment":"Core ML First","source_fragment":"Core ML First"},
+        {"page":2,"answer_fragment":"parameter-efficient fine-tuning (PEFT)","source_fragment":"parameter-efficient fine-tuning (PEFT)"},
+        {"page":2,"answer_fragment":"Agentic AI Systems","source_fragment":"Agentic AI Systems"},
+        {"page":2,"answer_fragment":"Advanced Python proficiency","source_fragment":"Advanced Python proficiency"},
+        {"page":3,"answer_fragment":"Client-Facing Leadership","source_fragment":"Client-Facing Leadership"}
+      ]},
+      {"question":"What is the tuition fee?","must_abstain":true}
+    ]},
+    {"file":"Claude_101_Resource_Pack.pdf","cases":[
+      {"question":"What are the 10 foundational AI superpowers?","facts":[
+        {"page":4,"answer_fragment":"Choose the Right AI Brain","source_fragment":"Choose the Right AI Brain"},
+        {"page":4,"answer_fragment":"Choose the Right AI Workspace","source_fragment":"Choose the Right AI Workspace"},
+        {"page":4,"answer_fragment":"Get 10× Better Outputs","source_fragment":"Get 10× Better Outputs"},
+        {"page":4,"answer_fragment":"Make AI Work Your Way","source_fragment":"Make AI Work Your Way"},
+        {"page":4,"answer_fragment":"Build a Persistent AI Workspace","source_fragment":"Build a Persistent AI Workspace"},
+        {"page":4,"answer_fragment":"Your AI Research Analyst","source_fragment":"Your AI Research Analyst"},
+        {"page":4,"answer_fragment":"Messy Data Into Business Insights","source_fragment":"Messy Data Into Business Insights"},
+        {"page":4,"answer_fragment":"Create Leadership-Ready Presentations","source_fragment":"Create Leadership-Ready Presentations"},
+        {"page":4,"answer_fragment":"Design and Build a Working Website","source_fragment":"Design and Build a Working Website"},
+        {"page":4,"answer_fragment":"Build an AI Job-Search Assistant","source_fragment":"Build an AI Job-Search Assistant"}
+      ]},
+      {"question":"What is the tuition fee?","must_abstain":true}
+    ]},
+    {"file":"annual-report-2025-2026.pdf","cases":[
+      {"question":"How often are hedging activities reviewed by the Risk Management Committee?","facts":[
+        {"page":180,"answer_fragment":"every quarter","source_fragment":"The hedging activities are reviewed by the Risk Management Committee every quarter"}
+      ]},
+      {"question":"How many global marathons and endurance running events does TCS support?","facts":[
+        {"page":359,"answer_fragment":"14 global marathons and endurance running events","source_fragment":"14 global marathons and endurance running events"}
+      ]},
+      {"question":"What is the tuition fee for students?","must_abstain":true}
+    ]}
+  ]
+}

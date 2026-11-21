@@ -7,7 +7,6 @@ Includes prompt injection defense boundaries.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -26,7 +25,7 @@ from app.ai.models import (
 from app.ai.observability import get_cached_answer, log_ai_transaction, set_cached_answer
 from app.ai.retrieval import hybrid_search
 
-PROMPT_VERSION = "v1.1"
+PROMPT_VERSION = "v2-evidence-only"
 
 
 def calculate_grounding(
@@ -330,18 +329,12 @@ def _synthesize_offline_grounded_answer(prompt: str) -> tuple[str, list[str], st
             len(answer.split()),
         )
 
-    # 4. Fallback: return the first substantive sentence
-    cid, page, content = passages[0]
-    units = _extract_substantive_units(content)
-    sub = [u for u in units if len(u) > 25 and not re.match(r"^\d+\.\s+[A-Za-z\s]+$", u)]
-    first = sub[0] if sub else (units[0] if units else content[:120])
-    answer = f"Based on page {page}, {first}"
     return (
-        answer,
-        [cid],
+        "I can't answer based on the document.",
+        [],
         "deterministic-offline-model",
         len(prompt.split()),
-        len(answer.split()),
+        9,
     )
 
 
@@ -468,7 +461,7 @@ def answer_question_with_citations(
     import hashlib
 
     cache_key = hashlib.sha256(
-        f"{owner_id}:{document_id}:{PROMPT_VERSION}:{query.strip().lower()}:{allow_external}".encode()
+        f"{owner_id}:{document_id}:{PROMPT_VERSION}:{query.strip().lower()}:{allow_external}:{top_k}:{json.dumps([m.model_dump() for m in history or []], sort_keys=True)}".encode()
     ).hexdigest()
     cached_payload = get_cached_answer(cache_key)
     if cached_payload:
@@ -481,7 +474,9 @@ def answer_question_with_citations(
             pass
 
     # 1. Retrieve candidates
-    retrieved_chunks = hybrid_search(db, document_id, query, top_n=top_k)
+    retrieved_chunks = hybrid_search(
+        db, document_id, query, top_n=top_k, allow_external=allow_external
+    )
     if not retrieved_chunks:
         return RAGResponse(
             answer="No relevant text found in the document.",
@@ -501,60 +496,41 @@ def answer_question_with_citations(
         prompt, allow_external=allow_external
     )
 
-    # 4. Strictly validate used_chunk_ids against retrieved set (drop fabricated IDs)
-    valid_citations: list[CitationSource] = []
-    for cid in reported_chunk_ids:
-        if cid in retrieved_ids:
-            chunk = retrieved_ids[cid]
-            units = _extract_substantive_units(chunk.content)
-            sub_units = [
-                u for u in units if len(u) > 25 and not re.match(r"^\d+\.\s+[A-Za-z\s]+$", u)
-            ]
-            quote = (
-                sub_units[0] if sub_units else (units[0] if units else chunk.content.split("\n")[0])
-            )
-            quote = quote.strip()
-            if len(quote) > 120:
-                quote = quote[:117] + "..."
+    # A retrieved ID alone does not prove that the generated answer is supported.
+    # This compatibility API returns extractive statements. Unverified paraphrases
+    # are refused rather than given an arbitrary top-result citation.
+    used_chunks = [
+        retrieved_ids[cid] for cid in dict.fromkeys(reported_chunk_ids) if cid in retrieved_ids
+    ]
+    body = re.sub(r"^Here is an overview[^\n]*\n", "", answer_text)
+    body = re.sub(r"(?m)^\s*(?:[•*-] )?(?:Based on page \d+,? |Page \d+: ?)", "", body)
+    body = re.sub(r"^the primary objective is: ", "", body)
+    statements = [t.strip() for t in re.split(r"\n+|(?<=[.!?])\s+", body) if t.strip()]
 
-            valid_citations.append(
-                CitationSource(
-                    chunk_id=chunk.id,
-                    page=chunk.page,
-                    quote=quote,
-                    rects=chunk.rects,
-                    page_w=chunk.page_w,
-                    page_h=chunk.page_h,
-                    rotation=chunk.rotation,
-                )
-            )
+    def normalized(text: str) -> str:
+        return " ".join(text.casefold().split()).strip(" .!?")
 
-    # If the LLM returned no IDs but gave an answer, fallback to the top retrieved chunk
-    if not valid_citations and retrieved_chunks:
-        top_c = retrieved_chunks[0]
-        top_units = _extract_substantive_units(top_c.content)
-        top_sub = [
-            u for u in top_units if len(u) > 25 and not re.match(r"^\d+\.\s+[A-Za-z\s]+$", u)
-        ]
-        quote = (
-            top_sub[0] if top_sub else (top_units[0] if top_units else top_c.content.split("\n")[0])
+    evidence = " ".join(normalized(c.content) for c in used_chunks)
+    supported = bool(statements and used_chunks) and all(
+        normalized(t) in evidence for t in statements
+    )
+    if not supported:
+        answer_text = "I can't answer based on the document."
+        used_chunks = []
+    valid_citations = [
+        CitationSource(
+            chunk_id=c.id,
+            page=c.page,
+            quote=c.content,
+            rects=c.rects,
+            page_w=c.page_w,
+            page_h=c.page_h,
+            rotation=c.rotation,
         )
-        quote = quote.strip()
-        if len(quote) > 120:
-            quote = quote[:117] + "..."
-        valid_citations.append(
-            CitationSource(
-                chunk_id=top_c.id,
-                page=top_c.page,
-                quote=quote,
-                rects=top_c.rects,
-                page_w=top_c.page_w,
-                page_h=top_c.page_h,
-                rotation=top_c.rotation,
-            )
-        )
+        for c in used_chunks
+    ]
 
-    grounding = calculate_grounding(retrieved_chunks, query, answer_text)
+    grounding = calculate_grounding(used_chunks, query, answer_text)
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
     response_obj = RAGResponse(
         answer=answer_text,
@@ -594,109 +570,29 @@ async def stream_answer_with_citations(
     owner_id: str = "default_user",
     allow_external: bool = False,
 ) -> AsyncGenerator[str, None]:
-    """
-    Streams RAG response tokens via Server-Sent Events (SSE).
-    Emits:
-    - Status events
-    - Grounding confidence indicators
-    - Server-side citations linked to database chunks
-    - Progressive token-by-token text tokens
-    - Final completion metadata and [DONE] signal
-    """
-    t0 = time.perf_counter()
+    """SSE transport for the same verified answer path, without artificial token delays."""
+    from functools import partial
 
-    # 1. Status event
-    yield f"data: {json.dumps({'type': 'status', 'message': 'Searching document passages via hybrid RRF...'})}\n\n"
+    import anyio
 
-    # 2. Retrieve candidates
-    retrieved_chunks = hybrid_search(db, document_id, query, top_n=top_k)
-    if not retrieved_chunks:
-        yield f"data: {json.dumps({'type': 'grounding', 'score': 0.0, 'confidence': 'Low', 'evidence_count': 0})}\n\n"
-        yield f"data: {json.dumps({'type': 'citations', 'citations': []})}\n\n"
-        no_info = "I cannot find any relevant information in the provided document."
-        for word in no_info.split(" "):
-            yield f"data: {json.dumps({'type': 'token', 'content': word + ' '})}\n\n"
-            await asyncio.sleep(0.015)
-        yield f"data: {json.dumps({'type': 'done', 'model_used': 'none', 'latency_ms': round((time.perf_counter() - t0) * 1000, 2), 'cached': False})}\n\n"
-        yield "data: [DONE]\n\n"
-        return
-
-    retrieved_ids = {c.id: c for c in retrieved_chunks}
-
-    # 3. Build prompt
-    prompt = _build_injection_defended_prompt(query, retrieved_chunks, history=history)
-
-    # 4. Resolve LLM response
-    answer_text, reported_chunk_ids, model_name, p_tokens, c_tokens = _call_llm_with_fallback(
-        prompt, allow_external=allow_external
+    yield f"data: {json.dumps({'type': 'status', 'message': 'Searching the document...'})}\n\n"
+    response = await anyio.to_thread.run_sync(
+        partial(
+            answer_question_with_citations,
+            db,
+            document_id,
+            query,
+            top_k=top_k,
+            history=history,
+            owner_id=owner_id,
+            allow_external=allow_external,
+        )
     )
-
-    # 5. Build verified citations strictly from server database chunk index
-    valid_citations: list[CitationSource] = []
-    for cid in reported_chunk_ids:
-        if cid in retrieved_ids:
-            chunk = retrieved_ids[cid]
-            units = _extract_substantive_units(chunk.content)
-            sub_units = [
-                u for u in units if len(u) > 25 and not re.match(r"^\d+\.\s+[A-Za-z\s]+$", u)
-            ]
-            quote = (
-                sub_units[0] if sub_units else (units[0] if units else chunk.content.split("\n")[0])
-            )
-            quote = quote.strip()
-            if len(quote) > 120:
-                quote = quote[:117] + "..."
-            valid_citations.append(
-                CitationSource(
-                    chunk_id=chunk.id,
-                    page=chunk.page,
-                    quote=quote,
-                    rects=chunk.rects,
-                    page_w=chunk.page_w,
-                    page_h=chunk.page_h,
-                    rotation=chunk.rotation,
-                )
-            )
-
-    if not valid_citations and retrieved_chunks:
-        top_c = retrieved_chunks[0]
-        top_units = _extract_substantive_units(top_c.content)
-        top_sub = [
-            u for u in top_units if len(u) > 25 and not re.match(r"^\d+\.\s+[A-Za-z\s]+$", u)
-        ]
-        quote = (
-            top_sub[0] if top_sub else (top_units[0] if top_units else top_c.content.split("\n")[0])
-        )
-        quote = quote.strip()
-        if len(quote) > 120:
-            quote = quote[:117] + "..."
-        valid_citations.append(
-            CitationSource(
-                chunk_id=top_c.id,
-                page=top_c.page,
-                quote=quote,
-                rects=top_c.rects,
-                page_w=top_c.page_w,
-                page_h=top_c.page_h,
-                rotation=top_c.rotation,
-            )
-        )
-
-    # Calculate grounding metrics
-    grounding = calculate_grounding(retrieved_chunks, query, answer_text)
-
-    # Emit grounding & citations early so the UI renders citation cards and badges immediately
-    yield f"data: {json.dumps({'type': 'grounding', 'score': grounding.score, 'confidence': grounding.confidence, 'evidence_count': grounding.evidence_count})}\n\n"
-    citations_data = [c.model_dump() for c in valid_citations]
-    yield f"data: {json.dumps({'type': 'citations', 'citations': citations_data})}\n\n"
-
-    # Token-by-token emission
-    words = answer_text.split(" ")
-    for idx, w in enumerate(words):
-        token = w if idx == len(words) - 1 else w + " "
-        yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
-        await asyncio.sleep(0.015)
-
-    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-    yield f"data: {json.dumps({'type': 'done', 'model_used': model_name, 'latency_ms': latency_ms, 'cached': False})}\n\n"
+    grounding = response.grounding or GroundingIndicator(
+        score=0, confidence="Low", evidence_count=0
+    )
+    yield f"data: {json.dumps({'type': 'grounding', **grounding.model_dump()})}\n\n"
+    yield f"data: {json.dumps({'type': 'citations', 'citations': [c.model_dump() for c in response.citations]})}\n\n"
+    yield f"data: {json.dumps({'type': 'token', 'content': response.answer})}\n\n"
+    yield f"data: {json.dumps({'type': 'done', 'model_used': response.model_used, 'latency_ms': response.latency_ms, 'cached': response.cached})}\n\n"
     yield "data: [DONE]\n\n"

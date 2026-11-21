@@ -49,8 +49,7 @@ def fill_form_fields(pdf_bytes: bytes, field_data: dict[str, Any], flatten: bool
                 widget.update()
 
     if flatten:
-        # Flatten by baking widgets
-        pass  # PyMuPDF doc.bake() or saving without widget dictionary
+        doc.bake(annots=False, widgets=True)
 
     out_bytes = doc.tobytes()
     doc.close()

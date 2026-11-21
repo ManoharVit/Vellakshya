@@ -46,8 +46,14 @@ def run_benchmark() -> dict[str, Any]:
         page_questions = [q for q in questions if q["expected_page"] == page_num]
         y_cursor = 72
         for q in page_questions:
-            page.insert_text(fitz.Point(72, y_cursor), f"Ref {q['id']}: {q['reference_answer']}")
-            y_cursor += 50
+            remaining = page.insert_textbox(
+                fitz.Rect(50, y_cursor, 560, y_cursor + 80),
+                f"Ref {q['id']}: {q['reference_answer']}",
+                fontsize=9,
+            )
+            if remaining < 0:
+                raise ValueError("The benchmark reference text did not fit its fixture.")
+            y_cursor += 84
     pdf_bytes = doc.tobytes()
     doc.close()
 
@@ -74,8 +80,11 @@ def run_benchmark() -> dict[str, Any]:
         lat = (time.perf_counter() - t0) * 1000
         latencies.append(lat)
 
-        content_merged = " ".join([c.content.lower() for c in retrieved])
-        if any(kw.lower() in content_merged for kw in q["expected_keywords"]):
+        expected = " ".join(q["reference_answer"].lower().split())
+        if any(
+            c.page == q["expected_page"] and expected in " ".join(c.content.lower().split())
+            for c in retrieved
+        ):
             hits += 1
 
     hit_rate = (hits / len(questions)) * 100.0
@@ -115,19 +124,22 @@ def run_benchmark() -> dict[str, Any]:
         "retrieval_p95_latency_ms": round(p95_latency, 2),
         "pii_documents_count": len(pii_data["test_documents"]),
         "pii_detection_recall": round(pii_recall, 1),
-        "pii_redaction_completeness": "100% (4-tier verified)",
-        "prompt_injection_immunity": "Verified (XML Isolation)",
+        "pii_redaction_completeness": "Not measured in this run",
+        "prompt_injection_immunity": "Not measured in this run",
     }
 
 
 def generate_markdown_table(metrics: dict[str, Any]) -> str:
+    retrieval_status = "PASS" if metrics["retrieval_hit_rate_at_3"] >= 80 else "FAIL"
+    latency_status = "PASS" if metrics["retrieval_p95_latency_ms"] < 150 else "FAIL"
+    pii_status = "PASS" if metrics["pii_detection_recall"] >= 90 else "FAIL"
     md = f"""| Benchmark Metric | Measured Result | Production Target | Status |
 | :--- | :--- | :--- | :--- |
-| **Retrieval Hit Rate@3 (Golden Set)** | **{metrics["retrieval_hit_rate_at_3"]}%** ({metrics["golden_questions_count"]} questions) | $\\ge 80.0\\%$ | **PASS** |
-| **Retrieval Latency (p95)** | **{metrics["retrieval_p95_latency_ms"]} ms** | $< 150\\text{{ ms}}$ | **PASS** |
-| **Local PII Detection Recall** | **{metrics["pii_detection_recall"]}%** ({metrics["pii_documents_count"]} docs) | $\\ge 90.0\\%$ | **PASS** |
-| **Redaction Multi-Pass Scrubbing** | **{metrics["pii_redaction_completeness"]}** | 0 text bytes residual | **PASS** |
-| **Prompt Injection Defense** | **{metrics["prompt_injection_immunity"]}** | Untrusted data isolation | **PASS** |
+| **Retrieval Hit Rate@3 (Golden Set)** | **{metrics["retrieval_hit_rate_at_3"]}%** ({metrics["golden_questions_count"]} questions) | $\\ge 80.0\\%$ | **{retrieval_status}** |
+| **Retrieval Latency (p95)** | **{metrics["retrieval_p95_latency_ms"]} ms** | $< 150\\text{{ ms}}$ | **{latency_status}** |
+| **Local PII Detection Recall** | **{metrics["pii_detection_recall"]}%** ({metrics["pii_documents_count"]} docs) | $\\ge 90.0\\%$ | **{pii_status}** |
+| **Redaction Multi-Pass Scrubbing** | **{metrics["pii_redaction_completeness"]}** | 0 text bytes residual | **UNVERIFIED** |
+| **Prompt Injection Defense** | **{metrics["prompt_injection_immunity"]}** | Untrusted data isolation | **UNVERIFIED** |
 """
     return md
 

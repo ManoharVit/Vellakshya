@@ -162,8 +162,13 @@ def test_golden_set_retrieval_hit_rate():
         y_cursor = 72
         for q in page_questions:
             fact_text = f"Reference for {q['id']}: {q['reference_answer']}"
-            page.insert_text(fitz.Point(72, y_cursor), fact_text)
-            y_cursor += 50
+            assert (
+                page.insert_textbox(
+                    fitz.Rect(50, y_cursor, 560, y_cursor + 80), fact_text, fontsize=9
+                )
+                >= 0
+            )
+            y_cursor += 84
 
     pdf_bytes = doc.tobytes()
     doc.close()
@@ -189,10 +194,12 @@ def test_golden_set_retrieval_hit_rate():
 
     for q in questions:
         retrieved = hybrid_search(db, doc_id, q["question"], top_n=3)
-        retrieved_content = " ".join([c.content.lower() for c in retrieved])
-
-        # Check if at least one expected keyword is retrieved in top-3
-        hit = any(kw.lower() in retrieved_content for kw in q["expected_keywords"])
+        expected = " ".join(q["reference_answer"].lower().split())
+        # Require the full answer evidence on the oracle page, not a common keyword.
+        hit = any(
+            c.page == q["expected_page"] and expected in " ".join(c.content.lower().split())
+            for c in retrieved
+        )
         if hit:
             hits += 1
 

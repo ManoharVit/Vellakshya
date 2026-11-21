@@ -664,7 +664,7 @@ def test_f13_local_first_privacy_gate_blocks_external_ai_by_default(monkeypatch)
             owner_id="privacy_user",
             filename="privacy.pdf",
             sha256="fake_p_sha",
-            embedding_model="text-embedding-004",
+            embedding_model="local-deterministic-hash-v1",
             embedding_dim=768,
             chunks=chunks,
             embeddings=embeddings,

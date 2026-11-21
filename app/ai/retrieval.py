@@ -46,6 +46,7 @@ def hybrid_search(
     document_id: str,
     query: str,
     top_n: int = 5,
+    allow_external: bool | None = None,
 ) -> list[DocumentChunk]:
     """
     Executes hybrid retrieval:
@@ -54,7 +55,7 @@ def hybrid_search(
     3. Runs full-text keyword search.
     4. Fuses rankings with RRF (k=60).
     """
-    from app.ai.embeddings import LOCAL_DETERMINISTIC_HASH_MODEL, get_embedding_with_metadata
+    from app.ai.embeddings import get_embedding_with_metadata
     from app.ai.storage import AIDocument
 
     ai_doc = db.query(AIDocument).filter_by(id=document_id).first()
@@ -64,6 +65,8 @@ def hybrid_search(
         else "local-deterministic-hash-v1"
     )
     allow_ext: bool = bool(ai_doc.allow_external_ai) if ai_doc else False
+    if allow_external is not None:
+        allow_ext = allow_ext and allow_external
     dim: int = int(ai_doc.embedding_dim) if ai_doc and ai_doc.embedding_dim else 768
 
     vector_candidates: list[DocumentChunk] = []
@@ -77,10 +80,7 @@ def hybrid_search(
     )
 
     # Invariant: Never compare mismatched spaces (e.g. hash fallback query against dense cloud vectors)
-    space_compatible = not (
-        query_res.is_fallback
-        and model_name not in (LOCAL_DETERMINISTIC_HASH_MODEL, "text-embedding-004")
-    )
+    space_compatible = query_res.model_name == model_name and query_res.dimension == dim
 
     if space_compatible:
         vector_candidates = query_vector_chunks(db, document_id, query_res.vector, limit=20)

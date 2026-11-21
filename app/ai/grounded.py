@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Literal
 
 import pymupdf as fitz
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.ai.grounded_layout import Passage, page_passages, verify_passage
-from app.ai.grounded_questions import explicit_question_evidence
+from app.ai import grounded_summary
+from app.ai.grounded_layout import Passage, page_passages, summary_passages, verify_passage
 from app.ai.summarizer import ACTION_MARKERS, DATE_PATTERNS, DECISION_MARKERS, RISK_MARKERS
+from app.ai.table_evidence import table_overview
 
 CANNOT_ANSWER = "I can't answer based on the document."
 MAX_PAGES = 2_000
@@ -24,7 +25,9 @@ _FACT_QUESTION = re.compile(
     re.IGNORECASE,
 )
 _OVERVIEW_QUESTION = re.compile(
-    r"(?:summarize (?:this|the) document|"
+    r"(?:summari[sz]e (?:this|the) (?:pdf|document|file|report)|"
+    r"explain (?:this|the) (?:pdf|document|file|report)(?: in plain english)?|"
+    r"what is (?:this|the) (?:pdf|document|file|report) about|"
     r"what is (?:the executive summary|an overview) of (?:this|the) (?:[\w-]+ )?(?:document|report))",
     re.IGNORECASE,
 )
@@ -66,11 +69,21 @@ class ReportSection(BaseModel):
     citations: list[PageQuote]
 
 
+class ReportFinding(BaseModel):
+    text: str
+    citations: list[PageQuote]
+
+
 class GroundedReport(BaseModel):
     page_count: int
     pages_reviewed: int
     textless_pages: list[int]
     sections: list[ReportSection]
+    findings: list[ReportFinding] = Field(default_factory=list)
+    ocr_pages: list[int] = Field(default_factory=list)
+    summary_mode: str = "extractive"
+    evidence_pages: list[int] = Field(default_factory=list)
+    findings_pages: list[int] = Field(default_factory=list)
 
 
 @contextmanager
@@ -201,51 +214,138 @@ def _fact_evidence(question: str, passages: list[Passage]) -> list[Passage]:
 
 
 def answer_pdf(data: bytes, question: str) -> GroundedAnswer:
-    question = " ".join(question.strip().removesuffix("?").removesuffix(".").split())
-    with _open_pdf(data) as pdf:
-        pages = list(range(1, len(pdf) + 1))
-        passages, _ = _read_passages(pdf, pages)
-        if _OVERVIEW_QUESTION.fullmatch(question):
-            citations = _verified_quotes(pdf, _report_candidates(passages, pages, 3), 3)
-        else:
-            evidence = explicit_question_evidence(question, passages) or _fact_evidence(
-                question, passages
-            )
-            citations = _verified_quotes(
-                pdf, [passage for passage in evidence if len(passage.text) <= MAX_QUOTE_CHARS], 1
-            )
+    from app.ai.prepared_pdf import answer_prepared, prepare_pdf, report_prepared
 
-        return GroundedAnswer(
-            answer="\n\n".join(c.quote for c in citations) or CANNOT_ANSWER,
-            citations=citations,
+    payload = prepare_pdf(data)
+    question = " ".join(question.strip().rstrip("?.").split())
+    if _OVERVIEW_QUESTION.fullmatch(question):
+        return _report_answer(report_prepared(payload, "all", "medium"))
+    return answer_prepared(payload, question)
+
+
+def _report_answer(report: GroundedReport) -> GroundedAnswer:
+    if report.findings:
+        citations = [citation for item in report.findings[:3] for citation in item.citations]
+        body = "\n\n".join(
+            f"{item.text}\n[{_page_label(item.citations)}]" for item in report.findings[:3]
         )
+    else:
+        citations = [citation for section in report.sections for citation in section.citations][:3]
+        if not citations:
+            return GroundedAnswer(
+                answer="I couldn't read enough text to summarize this PDF.", citations=[]
+            )
+        body = "I found these passages in the PDF:\n\n" + "\n\n".join(
+            f"{citation.quote} [Page {citation.page}]" for citation in citations
+        )
+    coverage = []
+    if report.ocr_pages:
+        count = len(report.ocr_pages)
+        coverage.append(
+            f"Text was recognized from {count} scanned {'page' if count == 1 else 'pages'}."
+        )
+    if report.textless_pages:
+        count = len(report.textless_pages)
+        coverage.append(f"{count} {'page' if count == 1 else 'pages'} could not be read.")
+    return GroundedAnswer(answer="\n\n".join([body, *coverage]), citations=citations)
+
+
+def _page_label(citations: list[PageQuote]) -> str:
+    pages = sorted({citation.page for citation in citations})
+    return ("Page " if len(pages) == 1 else "Pages ") + ", ".join(map(str, pages))
 
 
 def report_pdf(
     data: bytes, scope: str, depth: Literal["short", "medium", "long", "detailed"]
 ) -> GroundedReport:
+    from app.ai.prepared_pdf import prepare_pdf, report_prepared
+
+    # Validate scope before doing embedding or model work.
     with _open_pdf(data) as pdf:
-        pages = _page_numbers(scope, len(pdf))
-        passages, textless = _read_passages(pdf, pages)
-        limit = _BUDGETS[depth]
-        citations = _verified_quotes(pdf, _report_candidates(passages, pages, limit), limit)
-        sections: dict[str, list[PageQuote]] = {
-            "Key passages": [],
-            **{title: [] for title, _ in _MARKERS},
-        }
-        for citation in sorted(citations, key=lambda c: c.page):
-            title = next(
-                (title for title, marker in _MARKERS if marker.search(citation.quote)),
-                "Key passages",
-            )
-            sections[title].append(citation)
-        return GroundedReport(
-            page_count=len(pdf),
-            pages_reviewed=len(pages),
-            textless_pages=textless,
-            sections=[
-                ReportSection(title=title, citations=quotes)
-                for title, quotes in sections.items()
-                if quotes
-            ],
+        _page_numbers(scope, len(pdf))
+    return report_prepared(prepare_pdf(data), scope, depth)
+
+
+def _report_passages(
+    pdf: fitz.Document, pages: list[int], passages: list[Passage]
+) -> list[Passage]:
+    by_page: dict[int, list[Passage]] = defaultdict(list)
+    for passage in passages:
+        by_page[passage.page].append(passage)
+    return [item for page in pages for item in summary_passages(pdf[page - 1], by_page[page])]
+
+
+def report_from_evidence(
+    page_count: int,
+    pages: list[int],
+    textless: list[int],
+    citations: list[PageQuote],
+    ranked: list[Passage],
+    scanned: dict[int, grounded_summary.ScannedPage],
+    limit: int,
+    table_passages: list[Passage] | None = None,
+) -> GroundedReport:
+    findings = [
+        ReportFinding(
+            text=text, citations=[PageQuote(page=row.page, quote=row.text) for row in rows]
         )
+        for text, rows in (
+            table_overview(table_passages or [], min(3, limit))
+            if not grounded_summary.enabled()
+            else []
+        )
+    ]
+    if grounded_summary.enabled():
+        sources = [item for scanned_page in scanned.values() for item in scanned_page.sources]
+        sources.extend(
+            grounded_summary.Source(item.page, item.text, item.heading) for item in ranked
+        )
+        outlines = [item.question_outline for item in scanned.values() if item.question_outline]
+        explanations = (
+            outlines
+            if len(outlines) == len(pages) <= limit
+            else grounded_summary.explain(sources, limit)
+        )
+        for explanation, evidence in explanations:
+            findings.append(
+                ReportFinding(
+                    text=explanation,
+                    citations=[PageQuote(page=item.page, quote=item.quote) for item in evidence],
+                )
+            )
+    sections: dict[str, list[PageQuote]] = {
+        "Key passages": [],
+        **{title: [] for title, _ in _MARKERS},
+    }
+    for citation in sorted(citations, key=lambda c: c.page):
+        title = next(
+            (title for title, marker in _MARKERS if marker.search(citation.quote)),
+            "Key passages",
+        )
+        sections[title].append(citation)
+    if not findings and scanned:
+        known_pages = {citation.page for citation in citations}
+        scan_quotes = [
+            PageQuote(page=page, quote=item.sources[0].quote)
+            for page, item in scanned.items()
+            if page not in known_pages
+        ][: max(0, limit - len(citations))]
+        if scan_quotes:
+            sections["Recognized text"] = scan_quotes
+    return GroundedReport(
+        page_count=page_count,
+        pages_reviewed=len(pages),
+        textless_pages=[page for page in textless if page not in scanned],
+        findings=findings[:limit],
+        summary_mode="model-assisted" if grounded_summary.enabled() and findings else "extractive",
+        evidence_pages=sorted({p.page for p in ranked} | set(scanned)),
+        findings_pages=sorted(
+            {citation.page for finding in findings[:limit] for citation in finding.citations}
+        ),
+        ocr_pages=sorted(scanned),
+        sections=[
+            ReportSection(title=title, citations=quotes)
+            for title, quotes in sections.items()
+            if quotes
+        ],
+    )

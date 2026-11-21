@@ -252,7 +252,7 @@ def format_summary_output(
         outlook_part = (
             " ".join(sentences[mid + 1 :])
             if len(sentences) > mid + 1
-            else "All items subject to operational review."
+            else "No further next steps were extracted."
         )
 
         return (
@@ -331,13 +331,15 @@ def summarize_text_extractive(
     top_sentences_set = set(s for s, _ in scored[:target_k])
 
     # Preserve chronological flow
-    chronological_top = [s for s in raw_sentences if s in top_sentences_set]
+    chronological_top = list(dict.fromkeys(s for s in raw_sentences if s in top_sentences_set))[
+        :target_k
+    ]
 
     formatted_summary = format_summary_output(chronological_top, level, tone, output_format)
     return formatted_summary, insights
 
 
-def _call_llm_summarize(
+def _call_llm_summarize_chunk(
     text: str,
     level: str,
     length: str,
@@ -467,6 +469,37 @@ INSTRUCTIONS:
     if provider == "openai":
         return _try_openai() or _try_gemini()
     return _try_gemini() or _try_openai()
+
+
+def _call_llm_summarize(
+    text: str, level: str, length: str, tone: str, output_format: str
+) -> Optional[tuple[str, ExtractedInsights, str]]:
+    """Map over every context window; accept only source-supported extractive output."""
+    pieces: list[str] = []
+    position = 0
+    model = None
+    while position < len(text):
+        end = min(position + 16_000, len(text))
+        if end < len(text):
+            boundary = text.rfind(" ", position, end)
+            if boundary > position:
+                end = boundary
+        chunk = text[position:end]
+        position = end
+        result = _call_llm_summarize_chunk(chunk, level, length, tone, output_format)
+        if result is None:
+            return None
+        summary, _, model = result
+        source = " ".join(chunk.casefold().split())
+        statements = [
+            s.strip(" -*•\n") for s in re.split(r"(?<=[.!?])\s+|\n+", summary) if s.strip()
+        ]
+        pieces.extend(s for s in statements if " ".join(s.casefold().split()) in source)
+    if not pieces or model is None:
+        return None
+    combined = " ".join(dict.fromkeys(pieces))
+    summary, insights = summarize_text_extractive(combined, level, length, tone, output_format)
+    return summary, insights, model
 
 
 def summarize_pdf_document(

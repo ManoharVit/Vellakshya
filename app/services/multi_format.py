@@ -26,7 +26,7 @@ import pymupdf
 from sqlalchemy.orm import Session
 
 from app.ai.chunking import extract_chunks_from_pdf_bytes
-from app.ai.embeddings import DEFAULT_EMBEDDING_DIM, DEFAULT_EMBEDDING_MODEL, get_embedding
+from app.ai.embeddings import get_embedding_with_metadata
 from app.ai.models import DocumentChunk, MultiFormatIngestResponse
 from app.ai.storage import store_document_and_chunks
 
@@ -547,7 +547,7 @@ def process_multi_format_document(
         pdf_bytes = synthesize_pdf_from_structure(doc_structure, filename=filename)
 
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
-    doc_id = f"mf_{sha256[:16]}"
+    doc_id = "mf_" + hashlib.sha256(f"{owner_id}:{sha256}".encode()).hexdigest()[:32]
 
     # Extract spatial chunks from synthesized or original PDF
     chunks = extract_chunks_from_pdf_bytes(pdf_bytes, document_id=doc_id)
@@ -569,7 +569,16 @@ def process_multi_format_document(
         ]
 
     # Compute embeddings respecting privacy gate (F13)
-    embeddings = [get_embedding(c.content, allow_external=allow_external_ai) for c in chunks]
+    results = [
+        get_embedding_with_metadata(
+            c.content, allow_external=allow_external_ai, allow_silent_fallback=True
+        )
+        for c in chunks
+    ]
+    if len({(r.model_name, r.dimension) for r in results}) != 1:
+        raise ValueError("Inconsistent embedding spaces. Retry document ingestion.")
+    model, dimension = results[0].model_name, results[0].dimension
+    embeddings = [r.vector for r in results]
 
     # Persist in database
     store_document_and_chunks(
@@ -578,8 +587,8 @@ def process_multi_format_document(
         owner_id=owner_id,
         filename=filename,
         sha256=sha256,
-        embedding_model=DEFAULT_EMBEDDING_MODEL,
-        embedding_dim=DEFAULT_EMBEDDING_DIM,
+        embedding_model=model,
+        embedding_dim=dimension,
         chunks=chunks,
         embeddings=embeddings,
         allow_external_ai=allow_external_ai,

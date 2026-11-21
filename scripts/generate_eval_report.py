@@ -19,7 +19,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 from app.ai.chunking import extract_chunks_from_pdf_bytes
-from app.ai.embeddings import get_embedding
+from app.ai.embeddings import get_embedding_with_metadata
 from app.ai.pii import scan_pdf_for_pii
 from app.ai.retrieval import hybrid_search
 from app.ai.storage import init_ai_tables, store_document_and_chunks
@@ -30,66 +30,66 @@ EVAL_DIR = ROOT_DIR / "tests" / "evals"
 
 
 def run_benchmark() -> dict[str, Any]:
-    db = SessionLocal()
-    init_ai_tables(db)
+    with SessionLocal() as db:
+        init_ai_tables(db)
 
-    # 1. RAG Evaluation
-    golden_path = EVAL_DIR / "golden_dataset.json"
-    with open(golden_path, "r", encoding="utf-8") as f:
-        golden_data = json.load(f)
+        # 1. RAG Evaluation
+        golden_path = EVAL_DIR / "golden_dataset.json"
+        with open(golden_path, "r", encoding="utf-8") as f:
+            golden_data = json.load(f)
 
-    questions = golden_data["questions"]
-    doc = fitz.open()
-    for page_idx in range(4):
-        page = doc.new_page(width=612, height=792)
-        page_num = page_idx + 1
-        page_questions = [q for q in questions if q["expected_page"] == page_num]
-        y_cursor = 72
-        for q in page_questions:
-            remaining = page.insert_textbox(
-                fitz.Rect(50, y_cursor, 560, y_cursor + 80),
-                f"Ref {q['id']}: {q['reference_answer']}",
-                fontsize=9,
-            )
-            if remaining < 0:
-                raise ValueError("The benchmark reference text did not fit its fixture.")
-            y_cursor += 84
-    pdf_bytes = doc.tobytes()
-    doc.close()
+        questions = golden_data["questions"]
+        doc = fitz.open()
+        for page_idx in range(4):
+            page = doc.new_page(width=612, height=792)
+            page_num = page_idx + 1
+            page_questions = [q for q in questions if q["expected_page"] == page_num]
+            y_cursor = 72
+            for q in page_questions:
+                remaining = page.insert_textbox(
+                    fitz.Rect(50, y_cursor, 560, y_cursor + 80),
+                    f"Ref {q['id']}: {q['reference_answer']}",
+                    fontsize=9,
+                )
+                if remaining < 0:
+                    raise ValueError("The benchmark reference text did not fit its fixture.")
+                y_cursor += 84
+        pdf_bytes = doc.tobytes()
+        doc.close()
 
-    doc_id = "doc_eval_report_run"
-    chunks = extract_chunks_from_pdf_bytes(pdf_bytes, document_id=doc_id)
-    embeddings = [get_embedding(c.content) for c in chunks]
-    store_document_and_chunks(
-        db,
-        doc_id,
-        "eval_user",
-        "eval.pdf",
-        "sha_eval",
-        "text-embedding-004",
-        768,
-        chunks,
-        embeddings,
-    )
+        doc_id = "doc_eval_report_run"
+        chunks = extract_chunks_from_pdf_bytes(pdf_bytes, document_id=doc_id)
+        embedding_results = [get_embedding_with_metadata(c.content) for c in chunks]
+        store_document_and_chunks(
+            db,
+            doc_id,
+            "eval_user",
+            "eval.pdf",
+            "sha_eval",
+            embedding_results[0].model_name,
+            embedding_results[0].dimension,
+            chunks,
+            [result.vector for result in embedding_results],
+        )
 
-    hits = 0
-    latencies: list[float] = []
-    for q in questions:
-        t0 = time.perf_counter()
-        retrieved = hybrid_search(db, doc_id, q["question"], top_n=3)
-        lat = (time.perf_counter() - t0) * 1000
-        latencies.append(lat)
+        hits = 0
+        latencies: list[float] = []
+        for q in questions:
+            t0 = time.perf_counter()
+            retrieved = hybrid_search(db, doc_id, q["question"], top_n=3)
+            lat = (time.perf_counter() - t0) * 1000
+            latencies.append(lat)
 
-        expected = " ".join(q["reference_answer"].lower().split())
-        if any(
-            c.page == q["expected_page"] and expected in " ".join(c.content.lower().split())
-            for c in retrieved
-        ):
-            hits += 1
+            expected = " ".join(q["reference_answer"].lower().split())
+            if any(
+                c.page == q["expected_page"] and expected in " ".join(c.content.lower().split())
+                for c in retrieved
+            ):
+                hits += 1
 
-    hit_rate = (hits / len(questions)) * 100.0
-    avg_latency = sum(latencies) / len(latencies)
-    p95_latency = sorted(latencies)[int(len(latencies) * 0.95)]
+        hit_rate = (hits / len(questions)) * 100.0
+        avg_latency = sum(latencies) / len(latencies)
+        p95_latency = sorted(latencies)[int(len(latencies) * 0.95)]
 
     # 2. PII Evaluation
     pii_path = EVAL_DIR / "mock_pii_dataset.json"
@@ -115,7 +115,6 @@ def run_benchmark() -> dict[str, Any]:
                 true_positives += 1
 
     pii_recall = (true_positives / total_pii_expected) * 100.0
-    db.close()
 
     return {
         "golden_questions_count": len(questions),

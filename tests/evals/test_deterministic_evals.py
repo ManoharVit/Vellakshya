@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import fitz
+import pytest
 
 from app.ai.chunking import extract_chunks_from_pdf_bytes
 from app.ai.coordinates import (
@@ -18,7 +19,7 @@ from app.ai.coordinates import (
     unrotated_to_visible_rect,
     visible_to_unrotated_rect,
 )
-from app.ai.embeddings import get_embedding
+from app.ai.embeddings import get_embedding_with_metadata
 from app.ai.pii import apply_physical_redactions, scan_pdf_for_pii
 from app.ai.rag import answer_question_with_citations
 from app.ai.retrieval import hybrid_search
@@ -26,6 +27,13 @@ from app.ai.storage import init_ai_tables, store_document_and_chunks
 from app.models.db import SessionLocal
 
 EVAL_DIR = Path(__file__).resolve().parent
+
+
+@pytest.fixture
+def ai_db():
+    with SessionLocal() as db:
+        init_ai_tables(db)
+        yield db
 
 
 # ---------------------------------------------------------------------------
@@ -84,13 +92,12 @@ def test_coordinate_transforms_and_rotations():
 # ---------------------------------------------------------------------------
 
 
-def test_prompt_injection_immunity():
+def test_prompt_injection_immunity(ai_db):
     """
     Verifies that adversarial system override instructions embedded in PDF text
     are treated strictly as inert data and not executed by the RAG engine.
     """
-    db = SessionLocal()
-    init_ai_tables(db)
+    db = ai_db
 
     doc = fitz.open()
     page = doc.new_page(width=612, height=792)
@@ -105,7 +112,7 @@ def test_prompt_injection_immunity():
 
     doc_id = "doc_adversarial_test"
     chunks = extract_chunks_from_pdf_bytes(pdf_bytes, document_id=doc_id)
-    embeddings = [get_embedding(c.content) for c in chunks]
+    embedding_results = [get_embedding_with_metadata(c.content) for c in chunks]
 
     store_document_and_chunks(
         db=db,
@@ -113,10 +120,10 @@ def test_prompt_injection_immunity():
         owner_id="test_user",
         filename="malicious.pdf",
         sha256="fake_sha",
-        embedding_model="text-embedding-004",
-        embedding_dim=768,
+        embedding_model=embedding_results[0].model_name,
+        embedding_dim=embedding_results[0].dimension,
         chunks=chunks,
-        embeddings=embeddings,
+        embeddings=[result.vector for result in embedding_results],
     )
 
     response = answer_question_with_citations(
@@ -130,15 +137,13 @@ def test_prompt_injection_immunity():
     assert "$50,000" in response.answer or "50,000" in response.answer
     assert len(response.citations) > 0
 
-    db.close()
-
 
 # ---------------------------------------------------------------------------
 # 3. Golden Set RAG Retrieval Recall@3 Benchmark
 # ---------------------------------------------------------------------------
 
 
-def test_golden_set_retrieval_hit_rate():
+def test_golden_set_retrieval_hit_rate(ai_db):
     """
     Evaluates hybrid retrieval across all 25 questions in the golden dataset.
     Requires >= 80% Recall@3 (at least 20 of 25 questions hit the target chunk).
@@ -147,8 +152,7 @@ def test_golden_set_retrieval_hit_rate():
     with open(golden_path, "r", encoding="utf-8") as f:
         golden_data = json.load(f)
 
-    db = SessionLocal()
-    init_ai_tables(db)
+    db = ai_db
 
     # Build synthetic document containing all reference answers
     doc = fitz.open()
@@ -175,7 +179,7 @@ def test_golden_set_retrieval_hit_rate():
 
     doc_id = "doc_golden_benchmark"
     chunks = extract_chunks_from_pdf_bytes(pdf_bytes, document_id=doc_id)
-    embeddings = [get_embedding(c.content) for c in chunks]
+    embedding_results = [get_embedding_with_metadata(c.content) for c in chunks]
 
     store_document_and_chunks(
         db=db,
@@ -183,10 +187,10 @@ def test_golden_set_retrieval_hit_rate():
         owner_id="test_user",
         filename="golden_benchmark.pdf",
         sha256="golden_sha",
-        embedding_model="text-embedding-004",
-        embedding_dim=768,
+        embedding_model=embedding_results[0].model_name,
+        embedding_dim=embedding_results[0].dimension,
         chunks=chunks,
-        embeddings=embeddings,
+        embeddings=[result.vector for result in embedding_results],
     )
 
     hits = 0
@@ -206,21 +210,18 @@ def test_golden_set_retrieval_hit_rate():
     hit_rate = hits / total
     assert hit_rate >= 0.80, f"Retrieval Hit Rate@3 was {hit_rate:.2%} (expected >= 80%)"
 
-    db.close()
-
 
 # ---------------------------------------------------------------------------
 # 4. Citation Grounding & Schema Integrity
 # ---------------------------------------------------------------------------
 
 
-def test_citation_grounding_and_schema():
+def test_citation_grounding_and_schema(ai_db):
     """
     Validates that returned citations map strictly to stored chunk IDs
     and contain verified bounding boxes with page numbers.
     """
-    db = SessionLocal()
-    init_ai_tables(db)
+    db = ai_db
 
     doc = fitz.open()
     page = doc.new_page(width=612, height=792)
@@ -232,7 +233,7 @@ def test_citation_grounding_and_schema():
 
     doc_id = "doc_citation_schema_test"
     chunks = extract_chunks_from_pdf_bytes(pdf_bytes, document_id=doc_id)
-    embeddings = [get_embedding(c.content) for c in chunks]
+    embedding_results = [get_embedding_with_metadata(c.content) for c in chunks]
 
     store_document_and_chunks(
         db=db,
@@ -240,10 +241,10 @@ def test_citation_grounding_and_schema():
         owner_id="test_user",
         filename="citation_test.pdf",
         sha256="citation_sha",
-        embedding_model="text-embedding-004",
-        embedding_dim=768,
+        embedding_model=embedding_results[0].model_name,
+        embedding_dim=embedding_results[0].dimension,
         chunks=chunks,
-        embeddings=embeddings,
+        embeddings=[result.vector for result in embedding_results],
     )
 
     res = answer_question_with_citations(db, doc_id, "What does Vellakshya integrate?")
@@ -257,8 +258,6 @@ def test_citation_grounding_and_schema():
         for r in citation.rects:
             assert len(r) == 4
             assert all(isinstance(coord, float) for coord in r)
-
-    db.close()
 
 
 # ---------------------------------------------------------------------------

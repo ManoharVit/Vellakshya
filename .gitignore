@@ -68,3 +68,6 @@ gcloud/
 *.sqlite3
 data/
 app/data/
+
+# Generated short-lived credentials from google-github-actions/auth
+gha-creds-*.json

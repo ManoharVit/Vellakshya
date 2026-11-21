@@ -8,11 +8,19 @@ multi-room isolation, ping/pong heartbeats, and offline action reconciliation.
 from __future__ import annotations
 
 import fitz
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def shared_client_lifespan():
+    """Keep peer WebSockets on the same application event loop."""
+    with client:
+        yield
 
 
 def create_sample_pdf(num_pages: int = 2) -> bytes:

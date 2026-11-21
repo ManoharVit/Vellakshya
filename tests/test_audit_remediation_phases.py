@@ -448,7 +448,7 @@ def test_f11_public_registration_locks_role_to_viewer():
 def test_f12_ai_document_cascade_deletion():
     """Verify DELETE /api/ai/documents/{doc_id} permanently purges AIDocument and AIChunks."""
     from app.ai.chunking import extract_chunks_from_pdf_bytes
-    from app.ai.embeddings import get_embedding
+    from app.ai.embeddings import LOCAL_DETERMINISTIC_HASH_MODEL, get_embedding
     from app.ai.router import _TRANSIENT_PDF_STORE
     from app.ai.storage import AIChunk, AIDocument, store_document_and_chunks
     from app.models.db import SessionLocal
@@ -470,7 +470,7 @@ def test_f12_ai_document_cascade_deletion():
             owner_id=owner_id,
             filename="cascade_test.pdf",
             sha256="fake_sha_f12",
-            embedding_model="text-embedding-004",
+            embedding_model=LOCAL_DETERMINISTIC_HASH_MODEL,
             embedding_dim=768,
             chunks=chunks,
             embeddings=embeddings,
@@ -513,7 +513,7 @@ def test_f12_ai_document_cascade_deletion():
 def test_f12_v2_document_deletion_cascades_to_ai_index():
     """Deleting a document via V2 DocumentService must cascade to any indexed AI document."""
     from app.ai.chunking import extract_chunks_from_pdf_bytes
-    from app.ai.embeddings import get_embedding
+    from app.ai.embeddings import LOCAL_DETERMINISTIC_HASH_MODEL, get_embedding
     from app.ai.storage import AIChunk, AIDocument, store_document_and_chunks
     from app.models.db import SessionLocal
     from app.services.document_service import DocumentService
@@ -542,7 +542,7 @@ def test_f12_v2_document_deletion_cascades_to_ai_index():
             owner_id=actor_id,
             filename="v2_cascade.pdf",
             sha256="fake_v2_sha",
-            embedding_model="text-embedding-004",
+            embedding_model=LOCAL_DETERMINISTIC_HASH_MODEL,
             embedding_dim=768,
             chunks=chunks,
             embeddings=embeddings,

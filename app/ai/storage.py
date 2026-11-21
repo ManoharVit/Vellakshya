@@ -19,6 +19,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    inspect,
     text,
 )
 from sqlalchemy.orm import Session
@@ -74,12 +75,17 @@ def init_ai_tables(db: Session) -> None:
 
     Base.metadata.create_all(bind=bind)
 
-    # Safe additive schema migration for allow_external_ai flag if table pre-existed
-    try:
-        db.execute(text("ALTER TABLE ai_documents ADD COLUMN allow_external_ai BOOLEAN DEFAULT 0;"))
+    # Startup-only additive migration for databases created before the privacy flag.
+    columns = {column["name"] for column in inspect(bind).get_columns("ai_documents")}
+    if "allow_external_ai" not in columns:
+        optional = "IF NOT EXISTS " if dialect_name == "postgresql" else ""
+        db.execute(
+            text(
+                "ALTER TABLE ai_documents ADD COLUMN "
+                f"{optional}allow_external_ai BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
         db.commit()
-    except Exception:
-        db.rollback()
 
 
 def store_document_and_chunks(
@@ -94,8 +100,7 @@ def store_document_and_chunks(
     embeddings: list[list[float]],
     allow_external_ai: bool = False,
 ) -> None:
-    """Persists document header and all associated spatial text chunks."""
-    init_ai_tables(db)
+    """Persists chunks after schema initialization at application startup."""
 
     # Check if document already exists
     existing_doc = db.query(AIDocument).filter(AIDocument.id == document_id).first()

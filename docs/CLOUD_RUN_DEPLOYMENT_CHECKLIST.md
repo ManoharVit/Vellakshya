@@ -51,45 +51,16 @@ This checklist provides the exact administrative steps for provisioning Google C
 
 ---
 
-## 3. Dedicated Service Account & GitHub Secrets
+## 3. Keyless GitHub deployment
 
-1. **Create Least-Privilege Deployment Service Account:**
-   ```bash
-   gcloud iam service-accounts create vellakshya-deployer \
-     --display-name="Vellakshya GitHub Actions Deployer"
-   ```
+Use the [GitHub OIDC/WIF setup guide](GITHUB_OIDC_SETUP.md) for project `vellakshya-gcp`.
+The workflow uses the existing `vellakshya-deployer@vellakshya-gcp.iam.gserviceaccount.com`
+with short-lived federated credentials. Do not create or upload service-account JSON keys.
+The organization policy blocking static key creation remains enabled.
 
-2. **Grant Minimal IAM Roles:**
-   ```bash
-   PROJECT_ID="vellakshya-prod"
-   SA_EMAIL="vellakshya-deployer@${PROJECT_ID}.iam.gserviceaccount.com"
-
-   # Cloud Run Admin
-   gcloud projects add-iam-policy-binding ${PROJECT_ID} \
-     --member="serviceAccount:${SA_EMAIL}" \
-     --role="roles/run.admin"
-
-   # Service Account User (to act as the runtime service account)
-   gcloud projects add-iam-policy-binding ${PROJECT_ID} \
-     --member="serviceAccount:${SA_EMAIL}" \
-     --role="roles/iam.serviceAccountUser"
-
-   # Artifact Registry Writer
-   gcloud projects add-iam-policy-binding ${PROJECT_ID} \
-     --member="serviceAccount:${SA_EMAIL}" \
-     --role="roles/artifactregistry.writer"
-   ```
-
-3. **Generate Key & Configure GitHub Secret:**
-   ```bash
-   gcloud iam service-accounts keys create sa-key.json \
-     --iam-account=${SA_EMAIL}
-   ```
-   - Copy the contents of `sa-key.json`.
-   - In GitHub repository (`ManoharVit/Vellakshya`): **Settings > Secrets and variables > Actions > New repository secret**.
-   - Name: `GCP_SA_KEY`
-   - Value: `<paste contents of sa-key.json>`
-   - Delete `sa-key.json` from your local machine immediately after adding to GitHub secrets.
+`GCP_DEPLOY_ENABLED=false` keeps deployment on hold while authentication is verified.
+The older project/budget examples elsewhere in this checklist are not a description of
+currently provisioned resources or settings enforced by the deployment workflow.
 
 ---
 

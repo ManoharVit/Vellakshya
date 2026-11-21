@@ -65,3 +65,6 @@ Thumbs.db
 .antigravity/
 .gemini/
 .claude/
+
+# Generated short-lived credentials from google-github-actions/auth
+gha-creds-*.json

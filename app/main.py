@@ -49,9 +49,14 @@ async def lifespan(app: FastAPI):
     Application lifecycle manager (Starlette 1.x & FastAPI 0.140+ standard).
     Starts the background worker queue processor upon launch and gracefully terminates upon shutdown.
     """
-    from app.models.db import init_db
+    from app.models.db import SessionLocal, init_db
 
     init_db()
+    if ai_router is not None:
+        from app.ai.storage import init_ai_tables
+
+        with SessionLocal() as db:
+            init_ai_tables(db)
     queue_instance.start_worker()
     try:
         async with anyio.create_task_group() as tasks:

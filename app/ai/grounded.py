@@ -153,7 +153,7 @@ def _report_candidates(passages: list[Passage], pages: list[int], limit: int) ->
         if 15 <= len(passage.text) <= MAX_QUOTE_CHARS
         and len(passage.text.split()) >= 3
         and not passage.in_example
-        and passage.complete
+        and (passage.complete or re.fullmatch(r"[^:\n]{2,80}:\s*\S.{2,}", passage.text))
     ]
     frequencies = Counter(p.text.casefold() for p in eligible)
 

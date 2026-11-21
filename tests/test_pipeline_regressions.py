@@ -251,6 +251,22 @@ def test_source_binding_recovers_pdf_ligatures_and_wrapped_words():
     assert source_span("The fee is 80 credits", "The fee is 40 credits") is None
 
 
+def test_report_retains_unpunctuated_label_value_facts():
+    from app.ai.prepared_pdf import prepare_pdf, report_prepared
+
+    with pymupdf.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((54, 70), "Release Details", fontsize=18)
+        page.insert_text((54, 110), "Release owner: Morgan Chen")
+        page.insert_text((54, 140), "Status: APPROVED FOR REVIEW")
+        report = report_prepared(prepare_pdf(pdf.tobytes()), "all", "short")
+
+    quotes = [citation.quote for section in report.sections for citation in section.citations]
+    assert "Release owner: Morgan Chen" in quotes
+    assert "Status: APPROVED FOR REVIEW" in quotes
+    assert "Release Details" not in quotes
+
+
 def test_short_named_list_survives_paragraph_embedding_dilution(monkeypatch):
     from app.ai import local_retrieval, prepared_pdf
     from app.ai.grounded_layout import Passage

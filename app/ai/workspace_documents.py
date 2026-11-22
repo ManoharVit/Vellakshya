@@ -172,7 +172,7 @@ def upload_pdf(file: Annotated[UploadFile, File()], session: WorkspaceSession) -
         sort_keys=True,
     ).encode()
     document_id = hashlib.sha256(
-        b"document-pipeline-v5" + configuration + owner.encode() + hashlib.sha256(data).digest()
+        b"document-pipeline-v8" + configuration + owner.encode() + hashlib.sha256(data).digest()
     ).hexdigest()
     now = time.time()
     with SessionLocal() as db:

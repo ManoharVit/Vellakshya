@@ -4,6 +4,7 @@ import json
 
 import httpx
 import pymupdf
+import pytest
 
 from app.ai.grounded_layout import Passage, page_passages, summary_passages
 from app.ai.grounded_summary import (
@@ -159,3 +160,61 @@ def test_unreadable_summary_is_distinct_from_a_missing_fact() -> None:
         "I couldn't read enough text to summarize this PDF."
     )
     assert answer_pdf(data, "What is the budget?").answer == CANNOT_ANSWER
+
+
+@pytest.mark.parametrize(
+    ("source", "claim", "supported"),
+    [
+        ("The review may improve safety.", "The safety review improves safety.", False),
+        ("The review may improve safety.", "The safety review must improve safety.", False),
+        ("The review may improve safety.", "The safety review could improve safety.", True),
+        ("Reviewers should check the archive.", "Reviewers must check the archive.", False),
+        (
+            "Reviewers must check the archive.",
+            "The archive check is mandatory for reviewers.",
+            True,
+        ),
+        ("Applicants may travel but must register.", "Applicants must register.", True),
+        (
+            "The facility opens after clearance passes. The budget is 10 credits.",
+            "The budget provides 10 credits.",
+            True,
+        ),
+        (
+            "For a revised request, it implies that the response contains updated content.",
+            "Revised requests contain updated response content.",
+            False,
+        ),
+        ("The review process is lengthy.", "The review process is", False),
+        ("The review process is lengthy.", "The review process is.", False),
+        (
+            "The archive opens after the independent humidity audit passes.",
+            "The archive opens.",
+            False,
+        ),
+        (
+            "The archive opens after the independent humidity audit passes.",
+            "The archive opens after passing its humidity audit.",
+            True,
+        ),
+        (
+            "For a revised request, it implies that the response contains updated content.",
+            "A revised request requires updated response content.",
+            False,
+        ),
+    ],
+)
+def test_summary_guards_remain_effective_when_model_verification_is_wrong(
+    monkeypatch, source: str, claim: str, supported: bool
+) -> None:
+    from app.ai import grounded_summary
+
+    def generate(client, instructions, content, schema, *, tokens):
+        if schema is grounded_summary.Draft:
+            return schema(findings=[{"text": claim, "source_ids": [0]}])
+        return schema(supported_finding_ids=[0])
+
+    monkeypatch.setattr(grounded_summary, "_generate", generate)
+    evidence = Source(1, source)
+    result = _explain(None, [evidence], 1)
+    assert result == ([(claim, [evidence])] if supported else [])

@@ -75,26 +75,41 @@ def _midpoint(rect: fitz.Rect) -> fitz.Point:
 
 
 def _hidden_regions(spans: list[dict], paths: list[dict]) -> list[fitz.Rect]:
-    opaque_rectangles = [
-        (path["seqno"], item[1])
-        for path in paths
-        if path["type"] in {"f", "fs"} and path["fill_opacity"] == 1
-        for item in path["items"]
-        if item[0] == "re"
-    ]
+    opaque_rectangles = []
+    clips: list[tuple[int, fitz.Rect]] = []
+    for path in paths:
+        level = path.get("level", 0)
+        clips = [(depth, rect) for depth, rect in clips if depth < level]
+        if path["type"] == "clip":
+            clips.append((level, fitz.Rect(path["scissor"])))
+            continue
+        if path["type"] not in {"f", "fs"} or path["fill_opacity"] != 1:
+            continue
+        for item in path["items"]:
+            if item[0] != "re":
+                continue
+            rectangle = fitz.Rect(item[1])
+            for _, clip in clips:
+                rectangle &= clip
+            if not rectangle.is_empty:
+                opaque_rectangles.append((path["seqno"], rectangle))
     hidden = []
     for span in spans:
         box = fitz.Rect(span["bbox"])
-        # MuPDF exposes ignored text (PDF rendering mode 3) as trace type 3.
-        if (
-            span["type"] == 3
-            or span["opacity"] <= 0
-            or any(
-                sequence > span["seqno"] and rectangle.intersects(box)
-                for sequence, rectangle in opaque_rectangles
-            )
-        ):
-            hidden.append(box)
+        invisible = span["type"] == 3 or span["opacity"] <= 0
+        covers = [
+            rectangle
+            for sequence, rectangle in opaque_rectangles
+            if sequence > span["seqno"] and rectangle.intersects(box)
+        ]
+        if not invisible and not covers:
+            continue
+        # One trace span can cover many lines. Never suppress its whole bounding box
+        # because an opaque callout intersects only a small part of it.
+        for char in span["chars"]:
+            glyph = fitz.Rect(char[3])
+            if invisible or any(rectangle.intersects(glyph) for rectangle in covers):
+                hidden.append(glyph)
     return hidden
 
 
@@ -313,12 +328,13 @@ def _table_passages(
 
 
 def page_passages(page: fitz.Page) -> list[Passage]:
-    paths = page.get_drawings()
+    paths = page.get_drawings(extended=True)
     spans = page.get_texttrace()
     hidden = _hidden_regions(spans, paths)
     if not paths and not hidden and (lines := _simple_lines(page, spans)) is not None:
         return _text_passages(page.number + 1, lines)
-    tables, table_regions = _table_passages(page, hidden, paths)
+    drawings = [path for path in paths if path["type"] in {"f", "s", "fs"}]
+    tables, table_regions = _table_passages(page, hidden, drawings)
     text = _text_passages(page.number + 1, _lines(page, hidden, table_regions))
     headings = [passage for passage in text if passage.text == passage.heading]
     for index, table in enumerate(tables):
@@ -329,7 +345,7 @@ def page_passages(page: fitz.Page) -> list[Passage]:
 
 def summary_passages(page: fitz.Page, base: Sequence[Passage]) -> list[Passage]:
     """Keep connected sentences in the original block and omit worked examples."""
-    hidden = _hidden_regions(page.get_texttrace(), page.get_drawings())
+    hidden = _hidden_regions(page.get_texttrace(), page.get_drawings(extended=True))
     lines = _lines(page, hidden, [])
     example_ranges: list[tuple[float, float]] = []
     for index, line in enumerate(lines):
@@ -347,29 +363,40 @@ def summary_passages(page: fitz.Page, base: Sequence[Passage]) -> list[Passage]:
     def within_example(y: float) -> bool:
         return any(start - 0.1 <= y < end for start, end in example_ranges)
 
-    blocks = page.get_text("blocks", flags=fitz.TEXTFLAGS_BLOCKS & ~fitz.TEXT_PRESERVE_IMAGES)
     passages: list[Passage] = [p for p in base if not within_example(p.top)]
-    for x0, y0, x1, y1, text, _, kind in blocks:
-        if kind != 0 or within_example(y0):
-            continue
-        if any(rect.intersects(fitz.Rect(x0, y0, x1, y1)) for rect in hidden):
-            continue
-        block_lines = [normalize(line) for line in text.splitlines() if normalize(line)]
-        value = " ".join(block_lines)
-        if len(block_lines) == 1 and 4 <= len(value.split()) <= 15:
-            if re.match(r"\s*(?:[\x13\x17•✓]|\d+[.)]\s)", text):
-                passages.append(Passage(page.number + 1, value, value, top=y0))
-        if len(block_lines) > 1 and len(value.split()) >= 10:
-            heading = (
-                block_lines[0]
-                if len(block_lines[0]) <= 75 and len(block_lines[0].split()) < 8
-                else ""
-            )
-            passages.extend(
-                Passage(page.number + 1, sentence, heading, top=y0)
-                for sentence in _sentences(value)
-                if 30 <= len(sentence) <= 650
-            )
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+    for block in page.get_text("dict", flags=flags)["blocks"]:
+        groups: list[list[tuple[str, float]]] = [[]]
+        for raw_line in block.get("lines", ()):
+            rect = fitz.Rect(raw_line["bbox"])
+            if within_example(rect.y0) or any(rect.intersects(region) for region in hidden):
+                if groups[-1]:
+                    groups.append([])
+                continue
+            text = "".join(span["text"] for span in raw_line["spans"])
+            if normalize(text):
+                groups[-1].append((text, rect.y0))
+        # Keep source-contiguous groups separate across covered/invisible lines.
+        for group in groups:
+            if not group:
+                continue
+            block_lines = [normalize(text) for text, _ in group]
+            value = " ".join(block_lines)
+            y0 = group[0][1]
+            if len(block_lines) == 1 and 4 <= len(value.split()) <= 15:
+                if re.match(r"\s*(?:[\x13\x17•✓]|\d+[.)]\s)", group[0][0]):
+                    passages.append(Passage(page.number + 1, value, value, top=y0))
+            if len(block_lines) > 1 and len(value.split()) >= 10:
+                heading = (
+                    block_lines[0]
+                    if len(block_lines[0]) <= 75 and len(block_lines[0].split()) < 8
+                    else ""
+                )
+                passages.extend(
+                    Passage(page.number + 1, sentence, heading, top=y0)
+                    for sentence in _sentences(value)
+                    if 30 <= len(sentence) <= 650
+                )
     return passages
 
 

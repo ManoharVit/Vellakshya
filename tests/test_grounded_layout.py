@@ -83,3 +83,22 @@ def test_report_preserves_complete_deadline_and_labeled_cells(maintenance_brief:
     )
     assert any("Activity: Filter maintenance | Duration: 30-45 min" in quote for quote in quotes)
     assert not any("The vendor may provide an estimate for" in quote for quote in quotes)
+
+
+def test_clipped_late_background_keeps_visible_text_and_excludes_covered_text() -> None:
+    from app.ai.grounded_layout import page_passages
+
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        page.insert_text((72, 100), "Visible cargo leaves on Tuesday.")
+        page.insert_text((72, 200), "Clipped cover conceals this text.")
+        page.insert_text((72, 350), "Unclipped cover conceals this text.")
+        page.draw_rect(page.rect, color=None, fill=(1, 1, 1))
+        xref = page.get_contents()[-1]
+        pdf.update_stream(xref, b"q 50 632 450 40 re W n\n" + pdf.xref_stream(xref) + b"\nQ")
+        page.draw_rect((50, 330, 550, 365), color=None, fill=(1, 1, 1))
+        assert "Clipped cover" in page.get_text()
+        quotes = " ".join(item.text for item in page_passages(page))
+        assert "Visible cargo leaves on Tuesday." in quotes
+        assert "Clipped cover" not in quotes
+        assert "Unclipped cover" not in quotes

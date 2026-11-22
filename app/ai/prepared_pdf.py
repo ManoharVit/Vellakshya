@@ -10,16 +10,18 @@ import unicodedata
 from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from typing import Literal
 
+import pymupdf as fitz
 from pydantic import BaseModel, Field
 
 from app.ai import grounded, grounded_summary, local_retrieval
 from app.ai.embeddings import generate_deterministic_embedding
-from app.ai.grounded_layout import Passage, verify_passage
+from app.ai.grounded_layout import Passage, _sentences, verify_passage
 from app.ai.grounded_questions import explicit_question_evidence
+from app.ai.search_terms import lexical_tokens
 from app.ai.section_evidence import carry_headings, context_passages, section_answer
-from app.ai.section_evidence import terms as query_terms
 from app.ai.table_evidence import list_from_table
 
 ReportDepth = Literal["short", "medium", "long", "detailed"]
@@ -33,6 +35,7 @@ def search_text(text: str) -> str:
 
 
 class PreparedPdf(BaseModel):
+    lexical_version: int = 0
     page_count: int
     passages: list[Passage]
     contexts: list[Passage] = Field(default_factory=list)
@@ -47,6 +50,69 @@ class PreparedPdf(BaseModel):
     embedding_model: str = "local-deterministic-hash-v1"
 
 
+def _remove_margin_boilerplate(pdf: fitz.Document, passages: list[Passage]) -> list[Passage]:
+    """Remove repeated incomplete margin labels, preserving body facts and page citations."""
+    appearances: dict[str, set[int]] = defaultdict(set)
+
+    def margin_label(item: Passage) -> str | None:
+        height = pdf[item.page - 1].rect.height
+        if (
+            item.cells
+            or item.complete
+            or len(item.text) > 140
+            or not (item.top < 72 or item.top > height - 72)
+        ):
+            return None
+        return re.sub(r"\d+", "#", item.text.casefold())
+
+    for passage in passages:
+        if (label := margin_label(passage)) is not None:
+            appearances[label].add(passage.page)
+    repeated = {
+        label
+        for label, pages in appearances.items()
+        if len(pages) >= max(3, math.ceil(len(pdf) / 3))
+    }
+    return [item for item in passages if margin_label(item) not in repeated]
+
+
+def _semantic_index(contexts: list[Passage]) -> tuple[list[Passage], list[list[float]]]:
+    """Split only rejected inputs, keeping every source span and its own vector."""
+
+    def encode(batch: list[Passage], depth: int = 0) -> tuple[list[Passage], list[list[float]]]:
+        try:
+            vectors = local_retrieval.embed([search_text(f"{p.heading}\n{p.text}") for p in batch])
+            return batch, vectors
+        except local_retrieval.EmbeddingInputTooLong:
+            if depth >= 20:
+                raise
+            if len(batch) > 1:
+                middle = len(batch) // 2
+                left, right = batch[:middle], batch[middle:]
+            else:
+                passage = batch[0]
+                if len(passage.text) <= 64:
+                    raise  # A model/prefix problem cannot be fixed by endlessly splitting text.
+                middle = len(passage.text) // 2
+                space = passage.text.rfind(" ", len(passage.text) // 4, middle + 1)
+                if space > 0:
+                    middle = space
+                left = [replace(passage, text=passage.text[:middle])]
+                right = [replace(passage, text=passage.text[middle:])]
+            left_contexts, left_vectors = encode(left, depth + 1)
+            right_contexts, right_vectors = encode(right, depth + 1)
+            return left_contexts + right_contexts, left_vectors + right_vectors
+
+    indexed, vectors = [], []
+    for start in range(0, len(contexts), 64):
+        parts, encoded = encode(contexts[start : start + 64])
+        indexed.extend(parts)
+        vectors.extend(encoded)
+    if vectors and any(len(v) != len(vectors[0]) for v in vectors):
+        raise ValueError("The prepared index mixes incompatible vector spaces.")
+    return indexed, vectors
+
+
 def prepare_pdf(data: bytes) -> str:
     """Extract and verify each document version before it becomes queryable."""
     with grounded._open_pdf(data) as pdf:
@@ -58,7 +124,7 @@ def prepare_pdf(data: bytes) -> str:
         def supported(items: list[Passage]) -> list[Passage]:
             return [item for item in items if verify_passage(pdf, item, verified, text_pages)]
 
-        passages = supported(raw)
+        passages = _remove_margin_boilerplate(pdf, supported(raw))
         report_passages = []
         scans = {}
         report_passages = supported(grounded._report_passages(pdf, pages, passages))
@@ -79,33 +145,28 @@ def prepare_pdf(data: bytes) -> str:
             and not p.in_example
             and not any(p.text in c.text for c in by_page[p.page])
         )
+        if grounded_summary.enabled():
+            contexts, vectors = _semantic_index(contexts)
+        else:
+            vectors = [
+                generate_deterministic_embedding(search_text(f"{p.heading}\n{p.text}"), _VECTOR_DIM)
+                for p in contexts
+            ]
         texts = [search_text(f"{item.heading}\n{item.text}") for item in contexts]
-        vectors = (
-            local_retrieval.embed(texts)
-            if grounded_summary.enabled()
-            else [generate_deterministic_embedding(text, _VECTOR_DIM) for text in texts]
-        )
         dimension = len(vectors[0]) if vectors else 0
         compact = array("f", (n for vector in vectors for n in vector))
         if __import__("sys").byteorder != "little":
             compact.byteswap()
         return PreparedPdf(
+            lexical_version=1,
             page_count=len(pdf),
             passages=passages,
             contexts=contexts,
             report_passages=report_passages,
             textless_pages=textless,
             scans=scans,
-            lexical_terms=[dict(Counter(query_terms(search_text(p.text)))) for p in passages],
-            terms=[
-                dict(
-                    Counter(
-                        word[:-1] if len(word) > 4 and word.endswith("s") else word
-                        for word in _TOKEN.findall(text.casefold())
-                    )
-                )
-                for text in texts
-            ],
+            lexical_terms=[dict(Counter(lexical_tokens(search_text(p.text)))) for p in passages],
+            terms=[dict(Counter(lexical_tokens(text))) for text in texts],
             vectors_b64=base64.b64encode(compact.tobytes()).decode("ascii"),
             vector_dim=dimension,
             embedding_model=local_retrieval.EMBED_MODEL
@@ -130,7 +191,7 @@ def iter_vectors(prepared: PreparedPdf) -> Iterator[Sequence[float]]:
 
 def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
     """Fuse keyword and deterministic vector rankings within the supplied document."""
-    words = query_terms(search_text(question)) - {
+    words = set(lexical_tokens(search_text(question))) - {
         "how",
         "when",
         "can",
@@ -146,6 +207,14 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
         if prepared.embedding_model == local_retrieval.EMBED_MODEL
         else generate_deterministic_embedding(question, _VECTOR_DIM)
     )
+    if prepared.lexical_version != 1:
+        prepared.terms = [
+            dict(Counter(lexical_tokens(search_text(p.text))))
+            for p in (prepared.contexts or prepared.passages)
+        ]
+        prepared.lexical_terms = [
+            dict(Counter(lexical_tokens(search_text(p.text)))) for p in prepared.passages
+        ]
     count = len(prepared.terms)
     # BM25 reduces the influence of common words and long boilerplate paragraphs.
     lengths = [sum(t.values()) for t in prepared.terms]
@@ -187,11 +256,11 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
             and sum(word in prepared.terms[index] for word in words) >= max(1, len(words) * 0.6)
             and lexical(index) >= 1.0
         )
-    ][:6]  # Bound model context after filtering irrelevant semantic neighbours.
+    ][:12]  # Bound parent context before selecting complete source sentences.
     # Lexical sentence retrieval complements paragraph embeddings. A long abstract
     # can dilute a short list of dataset names or an isolated event/date field.
     sentence_terms = prepared.lexical_terms or [
-        dict(Counter(query_terms(search_text(p.text)))) for p in prepared.passages
+        dict(Counter(lexical_tokens(search_text(p.text)))) for p in prepared.passages
     ]
     total = len(sentence_terms)
     weights = {
@@ -204,8 +273,9 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
     }
 
     def sentence_score(i: int) -> float:
-        hits = sum(word in sentence_terms[i] for word in words)
-        if not words or hits < max(1, len(words) * 0.6):
+        # Rare answer-bearing terms must not lose to generic verbs just because
+        # their concise sentence repeats fewer of the question's words.
+        if not words:
             return 0
         return sum(weights[word] for word in words if word in sentence_terms[i]) / (
             1 + sum(sentence_terms[i].values()) / 100
@@ -214,58 +284,152 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
     best = sorted(range(total), key=sentence_score, reverse=True)
     direct = [
         prepared.passages[i]
-        for i in best[:3]
+        for i in best[:8]
         if sentence_score(i) >= 1
         and prepared.passages[i].text != prepared.passages[i].heading
         and not prepared.passages[i].in_example
     ]
+    count_question = bool(re.search(r"\b(?:how many|number of)\b", question, re.I))
+    scopes = [
+        set(lexical_tokens(x))
+        for x in re.findall(r"\b(?:all|every|each)\s+([\w-]+)", question, re.I)
+    ]
+
+    def scoped(p: Passage) -> bool:
+        return (
+            bool(scopes)
+            and bool(re.search(r"\b(?:all|every|each)\b", p.text, re.I))
+            and all(w <= set(lexical_tokens(p.text)) for w in scopes)
+        )
+
+    counted = [
+        p
+        for p in prepared.passages
+        if count_question
+        and local_retrieval._has_requested_count(question, p.text)
+        and not p.in_example
+        and p.text != p.heading
+    ]
+    counted.sort(
+        key=lambda p: (
+            scoped(p),
+            sum(weights.get(w, 0) for w in set(lexical_tokens(p.text)))
+            / (1 + len(p.text.split()) / 100),
+        ),
+        reverse=True,
+    )
+    preferred = {(p.page, p.text) for p in counted[:6] if not scopes or scoped(p)}
     combined = []
     seen = set()
-    for p in direct + contextual:
+    for p in counted[:6] + direct + contextual:
         key = (p.page, p.text)
         if key not in seen:
             combined.append(p)
             seen.add(key)
-    return combined[:6]
+    windows = []
+    keys = set()
+    for parent in combined:
+        for text in [parent.text] if parent.cells else _sentences(parent.text):
+            text = text.strip()
+            key = (parent.page, text)
+            if text and key not in keys and text != parent.heading:
+                windows.append(replace(parent, text=text))
+                keys.add(key)
+    scoped_windows = [p for p in windows if (p.page, p.text) in preferred]
+    if count_question and scopes and scoped_windows:
+        windows = scoped_windows
+    windows.sort(
+        key=lambda p: (
+            (p.page, p.text) in preferred,
+            sum(weights.get(w, 0) for w in set(lexical_tokens(p.text)))
+            / (1 + len(p.text.split()) / 100),
+        ),
+        reverse=True,
+    )
+    return windows[:12]
+
+
+def _full_answer_requested(question: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:list|what are|which are|full section|entire section|complete section)\b|\b(?:show|give|name)\b.*\ball\b",
+            question,
+            re.I,
+        )
+    )
+
+
+def _checked_answer(
+    question: str, text: str, sources: list[Passage], prepared: PreparedPdf
+) -> grounded.GroundedAnswer | None:
+    if (
+        not sources
+        or not text.strip()
+        or (not _full_answer_requested(question) and len(text.split()) > 80)
+    ):
+        return None  # Reject overlong responses; never cut away a qualification.
+    citations = []
+    seen = set()
+    for source in sources:
+        if source.in_example or not local_retrieval.answer_shape_valid(question, source):
+            return None
+        if not any(
+            p.page == source.page and local_retrieval.source_span(source.text, p.text) is not None
+            for p in prepared.passages + prepared.contexts
+        ):
+            return None
+        if (source.page, source.text) not in seen:
+            citations.append(grounded.PageQuote(page=source.page, quote=source.text))
+            seen.add((source.page, source.text))
+    return grounded.GroundedAnswer(answer=text, citations=citations)
+
+
+def _relationship_evidence(question: str, passages: list[Passage]) -> list[Passage]:
+    match = re.fullmatch(
+        r"what (?:does|do) (.+?) (?:show|prove|demonstrate|confirm|establish|mean)", question, re.I
+    )
+    if not match:
+        return []
+    relation = re.compile(
+        rf"^(?:the\s+)?{re.escape(match[1].strip())}\s+(?:shows?|proves?|demonstrates?|confirms?|establish(?:es)?|means?)\s+.+",
+        re.I,
+    )
+    matches = [p for p in passages if p.complete and not p.in_example and relation.match(p.text)]
+    return matches[:1] if len({p.text.casefold() for p in matches}) == 1 else []
 
 
 def answer_prepared(payload: str, question: str) -> grounded.GroundedAnswer:
     prepared = PreparedPdf.model_validate_json(payload)
     question = " ".join(question.strip().rstrip("?.").split())
     section = section_answer(question, prepared.passages)
-    if section:
-        text, sources = section
-        return grounded.GroundedAnswer(
-            answer=text, citations=[grounded.PageQuote(page=p.page, quote=p.text) for p in sources]
-        )
+    if section and _full_answer_requested(question):
+        checked = _checked_answer(question, section[0], section[1], prepared)
+        if checked:
+            return checked
     listed = list_from_table(question, prepared.passages)
     if listed:
-        text, rows = listed
-        return grounded.GroundedAnswer(
-            answer=text,
-            citations=[grounded.PageQuote(page=row.page, quote=row.text) for row in rows],
-        )
-    # Check the whole document for conflicts before accepting a ranked match.
-    supported = explicit_question_evidence(question, prepared.passages) or grounded._fact_evidence(
-        question, prepared.passages
+        checked = _checked_answer(question, listed[0], listed[1], prepared)
+        if checked:
+            return checked
+    supported = (
+        _relationship_evidence(question, prepared.passages)
+        or explicit_question_evidence(question, prepared.passages)
+        or grounded._fact_evidence(question, prepared.passages)
     )
     if supported:
-        match = supported[0]
-        if len(match.text) <= grounded.MAX_QUOTE_CHARS:
-            return grounded.GroundedAnswer(
-                answer=match.text,
-                citations=[grounded.PageQuote(page=match.page, quote=match.text)],
-            )
+        checked = _checked_answer(question, supported[0].text, supported[:1], prepared)
+        if checked:
+            return checked
     if prepared.embedding_model == local_retrieval.EMBED_MODEL:
-        candidates = [item for item in find_evidence(prepared, question) if not item.in_example]
-        selected = local_retrieval.select_answers(question, candidates)
-        if selected:
-            return grounded.GroundedAnswer(
-                answer="\n\n".join(item.text for item in selected),
-                citations=[
-                    grounded.PageQuote(page=item.page, quote=item.text) for item in selected
-                ],
-            )
+        candidates = section[1] if section else find_evidence(prepared, question)
+        selected = local_retrieval.select_answers(
+            question, [p for p in candidates if not p.in_example]
+        )
+        checked = _checked_answer(
+            question, "\n\n".join(p.text for p in selected), selected, prepared
+        )
+        if checked:
+            return checked
     return grounded.GroundedAnswer(answer=grounded.CANNOT_ANSWER, citations=[])
 
 

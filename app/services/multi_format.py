@@ -515,9 +515,12 @@ def process_multi_format_document(
 ) -> MultiFormatIngestResponse:
     """
     Ingests and parses any supported file type, creates a high-fidelity synthesized PDF,
-    and indexes spatial chunks for RAG, search, and translation.
+    and indexes spatial chunks for deterministic search and translation.
     """
     import hashlib
+
+    if allow_external_ai:
+        raise ValueError("AI and external document processing are disabled by application policy.")
 
     detected = detect_document_format(filename, file_bytes)
 
@@ -568,11 +571,9 @@ def process_multi_format_document(
             )
         ]
 
-    # Compute embeddings respecting privacy gate (F13)
+    # Compute deterministic in-process vectors.
     results = [
-        get_embedding_with_metadata(
-            c.content, allow_external=allow_external_ai, allow_silent_fallback=True
-        )
+        get_embedding_with_metadata(c.content, allow_external=False, allow_silent_fallback=False)
         for c in chunks
     ]
     if len({(r.model_name, r.dimension) for r in results}) != 1:
@@ -591,7 +592,7 @@ def process_multi_format_document(
         embedding_dim=dimension,
         chunks=chunks,
         embeddings=embeddings,
-        allow_external_ai=allow_external_ai,
+        allow_external_ai=False,
     )
 
     transient_store, purge_func = _get_transient_store()
@@ -615,5 +616,5 @@ def process_multi_format_document(
         text_preview=preview,
         pdf_url=f"/api/ai/documents/{doc_id}/download",
         owner_id=owner_id,
-        allow_external_ai=allow_external_ai,
+        allow_external_ai=False,
     )

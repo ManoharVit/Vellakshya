@@ -35,9 +35,9 @@ test.describe("Milestone 3: Translation & Multi-Format Ingestion E2E", () => {
     const domainSelect = page.locator("#translateDomain");
     await expect(domainSelect).toBeVisible();
 
-    const privacyCheck = page.locator("#translateLocalFirst");
-    await expect(privacyCheck).toBeVisible();
-    await expect(privacyCheck).toBeChecked();
+    await expect(page.getByText("Local processing (zero document egress)")).toBeVisible();
+    await expect(page.getByText(/AI providers are disabled/)).toBeVisible();
+    await expect(page.locator("#translateLocalFirst")).toHaveCount(0);
 
     const runBtn = page.locator("#btnRunTranslation");
     await expect(runBtn).toBeVisible();

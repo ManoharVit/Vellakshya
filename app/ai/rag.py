@@ -8,7 +8,6 @@ Includes prompt injection defense boundaries.
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from typing import AsyncGenerator, Optional
@@ -342,100 +341,11 @@ def _call_llm_with_fallback(
     prompt: str, allow_external: bool = False
 ) -> tuple[str, list[str], str, int, int]:
     """
-    Calls configured LLM provider respecting per-document local-first privacy gate (F13).
-    When allow_external is False (default), strictly executes offline deterministic synthesis with zero cloud egress.
-    When allow_external is True, consults LLM_PROVIDER setting (gemini, openai, or local).
+    Executes deterministic evidence synthesis with zero model inference or network egress.
     """
     if allow_external:
-        provider = os.environ.get("LLM_PROVIDER", "gemini").lower().strip()
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        raise ValueError("AI document answering is disabled by application policy.")
 
-        # Helper for Gemini call
-        def _try_gemini() -> Optional[tuple[str, list[str], str, int, int]]:
-            if not gemini_key:
-                return None
-            try:
-                import urllib.request
-
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={gemini_key}"
-                payload = json.dumps(
-                    {
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {
-                            "temperature": 0.0,
-                            "responseMimeType": "application/json",
-                        },
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    url, data=payload, headers={"Content-Type": "application/json"}
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    res_data = json.loads(response.read().decode("utf-8"))
-                    raw_text = res_data["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(raw_text)
-                    return (
-                        parsed.get("answer", ""),
-                        parsed.get("used_chunk_ids", []),
-                        "gemini-1.5-flash",
-                        res_data.get("usageMetadata", {}).get("promptTokenCount", 0),
-                        res_data.get("usageMetadata", {}).get("candidatesTokenCount", 0),
-                    )
-            except Exception:
-                return None
-
-        # Helper for OpenAI call
-        def _try_openai() -> Optional[tuple[str, list[str], str, int, int]]:
-            if not openai_key:
-                return None
-            try:
-                import urllib.request
-
-                url = "https://api.openai.com/v1/chat/completions"
-                payload = json.dumps(
-                    {
-                        "model": "gpt-4o-mini",
-                        "temperature": 0.0,
-                        "response_format": {"type": "json_object"},
-                        "messages": [{"role": "user", "content": prompt}],
-                    }
-                ).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=payload,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {openai_key}",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    res_data = json.loads(response.read().decode("utf-8"))
-                    raw_text = res_data["choices"][0]["message"]["content"]
-                    parsed = json.loads(raw_text)
-                    return (
-                        parsed.get("answer", ""),
-                        parsed.get("used_chunk_ids", []),
-                        "gpt-4o-mini",
-                        res_data.get("usage", {}).get("prompt_tokens", 0),
-                        res_data.get("usage", {}).get("completion_tokens", 0),
-                    )
-            except Exception:
-                return None
-
-        # Execute according to configured provider preference
-        if provider == "openai":
-            res = _try_openai() or _try_gemini()
-            if res:
-                return res
-        elif provider == "gemini":
-            res = _try_gemini() or _try_openai()
-            if res:
-                return res
-        elif provider in ("local", "offline"):
-            pass  # Explicitly configured for local offline synthesis
-
-    # Offline / Local-First Deterministic Synthesis (F13 Privacy Gate Default)
     return _synthesize_offline_grounded_answer(prompt)
 
 
@@ -450,9 +360,9 @@ def answer_question_with_citations(
 ) -> RAGResponse:
     """
     Executes grounded RAG workflow:
-    1. Hybrid retrieval (vector + keyword via RRF).
+    1. Deterministic retrieval (local vectors + keyword ranking).
     2. Prompt injection defense wrapping.
-    3. LLM synthesis returning used chunk IDs only, governed by allow_external privacy gate.
+    3. Deterministic evidence synthesis returning used chunk IDs only.
     4. Server-side database citation lookup.
     """
     t0 = time.perf_counter()
@@ -491,7 +401,7 @@ def answer_question_with_citations(
     # 2. Build prompt
     prompt = _build_injection_defended_prompt(query, retrieved_chunks, history=history)
 
-    # 3. Call LLM respecting allow_external privacy gate
+    # 3. Synthesize an answer from retrieved evidence only.
     answer_text, reported_chunk_ids, model_name, p_tokens, c_tokens = _call_llm_with_fallback(
         prompt, allow_external=allow_external
     )

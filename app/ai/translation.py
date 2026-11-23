@@ -4,7 +4,7 @@ Provides:
 - Domain-aware glossaries (Legal, Financial, Medical, Technical, General)
 - High-performance SHA-256 Translation Memory caching
 - Strict Local-First Privacy Gate (F13): deterministic offline translation with zero network egress
-- Cloud AI translation escalation (Gemini / OpenAI) when allow_external_ai = True
+- Deterministic local translation only; model providers are disabled
 - Segment-level layout alignment and typographic expansion factor calculations
 """
 
@@ -860,79 +860,17 @@ def translate_segment_deterministic(
     return translated, applied_terms
 
 
-def translate_text_cloud_ai(
-    text: str,
-    source_lang: str,
-    target_lang: str,
-    domain: str,
-) -> Optional[str]:
-    """
-    Routes translation to cloud LLM (Gemini / OpenAI) with strict boundary isolation
-    and domain glossary guidelines. Only called when allow_external_ai = True.
-    """
-    from app.core.config import config
-
-    src_name = SUPPORTED_LANGUAGES.get(source_lang, source_lang)
-    tgt_name = SUPPORTED_LANGUAGES.get(target_lang, target_lang)
-
-    # Curate domain prompt instructions
-    glossary = DOMAIN_GLOSSARIES.get(domain, {})
-    domain_rules = []
-    for k, v in list(glossary.items())[:8]:
-        if target_lang in v:
-            domain_rules.append(f"'{k}' -> '{v[target_lang]}'")
-    glossary_str = ", ".join(domain_rules) if domain_rules else "Standard professional register"
-
-    prompt = (
-        f"You are a professional, layout-preserving document translator. "
-        f"Translate the following text between <DOCUMENT_PASSAGES> tags from {src_name} to {tgt_name}.\n"
-        f"Domain: {domain.upper()}. Required terminology mappings: {glossary_str}.\n"
-        f"Preserve all Markdown formatting, headings, table pipes, numbering, and line structure.\n"
-        f"Respond ONLY with the translated text, without preamble, conversational remarks, or markdown code fences.\n\n"
-        f"<DOCUMENT_PASSAGES>\n{text}\n</DOCUMENT_PASSAGES>"
-    )
-
-    # Try Gemini
-    if config.gemini_api_key:
-        try:
-            import google.generativeai as genai
-
-            genai.configure(api_key=config.gemini_api_key)
-            model = genai.GenerativeModel("gemini-2.5-flash")
-            resp = model.generate_content(prompt)
-            if resp.text:
-                return str(resp.text).strip()
-        except Exception as e:
-            logger.warning(f"External Gemini translation failed: {e}")
-
-    # Try OpenAI
-    if config.openai_api_key:
-        try:
-            import openai
-
-            client = openai.OpenAI(api_key=config.openai_api_key)
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-            )
-            content = resp.choices[0].message.content
-            if content:
-                return str(content).strip()
-        except Exception as e:
-            logger.warning(f"External OpenAI translation failed: {e}")
-
-    return None
-
-
 def execute_document_translation(req: TranslationRequest) -> TranslationResponse:
     """
     Core translation orchestration pipeline:
     1. Extracts source text from request or transient document store.
     2. Segments into semantic units.
-    3. Applies Translation Memory and either local deterministic or cloud engine.
+    3. Applies translation memory and deterministic local rules.
     4. Computes typographic expansion factor and font scaling recommendations.
     """
+    if req.allow_external_ai:
+        raise ValueError("AI translation is disabled by application policy.")
+
     t0 = time.time()
     raw_text = (req.selected_text or "").strip()
 
@@ -965,7 +903,6 @@ def execute_document_translation(req: TranslationRequest) -> TranslationResponse
     mem = get_translation_memory()
     translated_segments: list[TranslatedSegment] = []
     total_cache_hits = 0
-    provider_used = "local_deterministic"
 
     for seg in segments_data:
         s_id = seg["segment_id"]
@@ -984,17 +921,8 @@ def execute_document_translation(req: TranslationRequest) -> TranslationResponse
             terms_applied = []
             seg_provider = "local_deterministic"
 
-            # Check privacy gate F13: only call cloud AI if allow_external_ai == True
-            if req.allow_external_ai:
-                cloud_res = translate_text_cloud_ai(s_text, source_lang, target_lang, domain)
-                if cloud_res:
-                    t_text = cloud_res
-                    seg_provider = "external_cloud"
-                    provider_used = "external_cloud"
-
-            if not t_text:
-                t_text, terms_applied = translate_segment_deterministic(s_text, target_lang, domain)
-                seg_provider = "local_deterministic"
+            t_text, terms_applied = translate_segment_deterministic(s_text, target_lang, domain)
+            seg_provider = "local_deterministic"
 
             # Record in translation memory
             mem.put(
@@ -1053,7 +981,7 @@ def execute_document_translation(req: TranslationRequest) -> TranslationResponse
         segments=translated_segments,
         total_segments=len(translated_segments),
         memory_cache_hits=total_cache_hits,
-        provider=provider_used,
+        provider="local_deterministic",
         average_expansion_factor=round(avg_expansion, 2),
         overflow_risk=overflow_risk,
         latency_ms=latency,

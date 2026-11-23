@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -11,10 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
-import httpx
 import pymupdf as fitz
-from pydantic import BaseModel, Field, ValidationError
-from pydantic_core import from_json
+from pydantic import BaseModel, Field
 
 from app.ai.grounded_layout import Passage, normalize
 
@@ -22,8 +19,6 @@ logger = logging.getLogger(__name__)
 _MAX_OCR_PAGES = int(os.getenv("DOCUMENT_MAX_OCR_PAGES", "2000"))
 _MAX_OCR_PIXELS = 8_000_000
 _OCR_DPI = 180
-_MODEL_URL = os.getenv("DOCUMENT_AI_URL", "http://127.0.0.1:11434").rstrip("/") + "/api/chat"
-_MODEL = os.getenv("DOCUMENT_CHAT_MODEL", "qwen3:4b")
 _MAX_SOURCES = 64
 _MAX_SOURCE_CHARS = 7_000
 _WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
@@ -116,10 +111,8 @@ class Verification(BaseModel):
 
 
 def enabled() -> bool:
-    return (
-        os.getenv("DOCUMENT_AI_PROVIDER", "none") == "ollama"
-        or os.getenv("VELLAKSHYA_LOCAL_SUMMARY") == "1"
-    )
+    """Model-assisted summaries are disabled by the product's no-AI policy."""
+    return False
 
 
 def _question_outline(page: int, lines: Sequence[str]) -> tuple[str, list[Source]] | None:
@@ -290,35 +283,10 @@ def ranked_passages(passages: Sequence[Passage], *, pages: int) -> list[Passage]
 
 
 def _generate(
-    client: httpx.Client, instructions: str, content: dict, schema: type[T], *, tokens: int
+    client: object, instructions: str, content: dict, schema: type[T], *, tokens: int
 ) -> T:
-    response = client.post(
-        _MODEL_URL,
-        json={
-            "model": _MODEL,
-            "stream": False,
-            "think": False,
-            "format": schema.model_json_schema(),
-            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": tokens},
-            "messages": [
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": json.dumps(content, ensure_ascii=False)},
-            ],
-        },
-    )
-    response.raise_for_status()
-    result = response.json()
-    raw_response = result["message"]["content"]
-    if not isinstance(raw_response, str):
-        raise ValueError("The local model response did not contain JSON text.")
-    try:
-        return schema.model_validate_json(raw_response)
-    except ValidationError:
-        if result.get("done_reason") != "length" or schema is not Draft:
-            raise
-        # Drop the possibly incomplete final finding. The evidence check still applies.
-        partial = from_json(raw_response, allow_partial=True)
-        return schema.model_validate({"findings": partial.get("findings", [])[:-1]})
+    del client, instructions, content, schema, tokens
+    raise RuntimeError("Model-assisted document analysis is disabled by application policy.")
 
 
 def _figure(value: str) -> str:
@@ -463,48 +431,34 @@ def _stays_close_to_sources(claim: str, evidence: str) -> bool:
 
 
 def explain(sources: Sequence[Source], limit: int) -> list[tuple[str, list[Source]]]:
-    """Map bounded evidence batches, then retain findings across the whole document."""
-    batches: list[list[Source]] = []
-    batch: list[Source] = []
-    chars = 0
-    seen = set()
+    """Return bounded, deduplicated source sentences without model inference."""
+    eligible: list[Source] = []
+    seen: set[str] = set()
     for item in sources:
-        if _DIRECTIVE.search(item.quote) or item.quote in seen:
+        quote = normalize(item.quote)
+        signature = quote.casefold()
+        if (
+            not quote
+            or _DIRECTIVE.search(quote)
+            or signature in seen
+            or not Passage(item.page, quote).complete
+        ):
             continue
-        seen.add(item.quote)
-        size = len(item.quote) + len(item.heading)
-        if batch and (chars + size > _MAX_SOURCE_CHARS or len(batch) >= _MAX_SOURCES):
-            batches.append(batch)
-            batch, chars = [], 0
-        batch.append(item)
-        chars += size
-    if batch:
-        batches.append(batch)
-    if not batches:
+        seen.add(signature)
+        eligible.append(Source(item.page, quote, item.heading))
+    if not eligible or limit <= 0:
         return []
-    results = []
-    with httpx.Client(timeout=httpx.Timeout(90, connect=2), trust_env=False) as client:
-        for batch in batches:
-            # A failure must propagate to a retryable stage, not masquerade as a ready summary.
-            results.append(_explain(client, batch, min(limit, 9)))
-    findings = []
-    seen_text = set()
-    # Round robin keeps later document batches represented in the final report.
-    for slot in range(max(map(len, results), default=0)):
-        for group in results:
-            if slot < len(group) and group[slot][0] not in seen_text:
-                findings.append(group[slot])
-                seen_text.add(group[slot][0])
-    if len(results) > limit:
-        # Sample batches over their full range rather than truncating the document tail.
-        firsts = [group[0] for group in results if group]
-        if len(firsts) > limit:
-            return [firsts[i * (len(firsts) - 1) // max(1, limit - 1)] for i in range(limit)]
-    return sorted(findings[:limit], key=lambda item: min(s.page for s in item[1]))
+    if len(eligible) <= limit:
+        selected = eligible
+    elif limit == 1:
+        selected = [eligible[0]]
+    else:
+        selected = [eligible[i * (len(eligible) - 1) // (limit - 1)] for i in range(limit)]
+    return [(item.quote, [item]) for item in selected]
 
 
 def _explain(
-    client: httpx.Client, sources: Sequence[Source], limit: int
+    client: object, sources: Sequence[Source], limit: int
 ) -> list[tuple[str, list[Source]]]:
     draft = _generate(
         client,

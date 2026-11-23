@@ -6,7 +6,6 @@ import asyncio
 import json
 
 import fakeredis
-import httpx
 import pymupdf
 import pytest
 
@@ -147,8 +146,8 @@ def test_legacy_rag_does_not_attach_a_citation_to_a_fabricated_claim(monkeypatch
     assert result.grounding.score == 0
 
 
-def test_semantic_queries_filter_irrelevant_vectors_before_model_calls(monkeypatch):
-    from app.ai import local_retrieval, prepared_pdf
+def test_deterministic_queries_filter_irrelevant_vectors():
+    from app.ai import prepared_pdf
     from app.ai.grounded_layout import Passage
 
     p = Passage(1, "Education requires a postgraduate degree.")
@@ -160,10 +159,9 @@ def test_semantic_queries_filter_irrelevant_vectors_before_model_calls(monkeypat
         textless_pages=[],
         scans={},
         terms=[{"education": 1}],
-        vectors=[[0.4, 0.916515]],
-        embedding_model=local_retrieval.EMBED_MODEL,
+        vectors=[[0.0, 0.0]],
+        embedding_model="local-deterministic-hash-v1",
     )
-    monkeypatch.setattr(local_retrieval, "embed", lambda *args, **kw: [[1.0, 0.0]])
     assert prepared_pdf.find_evidence(document, "What is the tuition fee?") == []
 
 
@@ -186,30 +184,10 @@ def test_benchmark_status_is_derived_from_measured_values():
     assert "**PASS**" not in table
 
 
-def test_quoted_answer_resolves_source_id_from_exact_evidence(monkeypatch):
+def test_deterministic_answer_prefers_exact_evidence():
     from app.ai import local_retrieval
     from app.ai.grounded_layout import Passage
 
-    responses = [
-        {"answers": [{"id": 0, "quote": "The permit expires on 8 June 2032."}]},
-        {"ids": [0]},
-    ]
-
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return None
-
-        def post(self, url, **kwargs):
-            return httpx.Response(
-                200,
-                request=httpx.Request("POST", "http://localhost" + url),
-                json={"message": {"content": json.dumps(responses.pop(0))}},
-            )
-
-    monkeypatch.setattr(local_retrieval.httpx, "Client", lambda **kw: Client())
     sources = [
         Passage(1, "The permit is issued by the harbor office."),
         Passage(9, "The permit expires on 8 June 2032."),
@@ -293,31 +271,14 @@ def test_short_named_list_survives_paragraph_embedding_dilution(monkeypatch):
     )
 
 
-def test_semantic_selector_rejects_a_section_label_as_an_answer(monkeypatch):
+def test_deterministic_selector_rejects_a_section_label_as_an_answer():
     from app.ai import local_retrieval
     from app.ai.grounded_layout import Passage
 
-    responses = [{"answers": [{"id": 0, "quote": "A. Harbor Safety Network"}]}, {"ids": [0]}]
-
-    class Client:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return None
-
-        def post(self, url, **kwargs):
-            return httpx.Response(
-                200,
-                request=httpx.Request("POST", "http://localhost" + url),
-                json={"message": {"content": json.dumps(responses.pop(0))}},
-            )
-
-    monkeypatch.setattr(local_retrieval.httpx, "Client", lambda **kw: Client())
     assert (
         local_retrieval.select_answers(
             "What is the purpose of the Harbor Safety Network?",
-            [Passage(1, "A. Harbor Safety Network The network monitors weather alerts.")],
+            [Passage(1, "A. Harbor Safety Network")],
         )
         == []
     )

@@ -31,6 +31,22 @@ _OVERVIEW_QUESTION = re.compile(
     r"what is (?:the executive summary|an overview) of (?:this|the) (?:[\w-]+ )?(?:document|report))",
     re.IGNORECASE,
 )
+_PAGE_SUMMARY_QUESTION = re.compile(
+    r"(?:"
+    r"summari[sz]e\s+(?:(?:only|the)\s+)*pages?\s+|"
+    r"(?:(?:give|show)\s+me\s+)?(?:a\s+|the\s+)?summary\s+of\s+"
+    r"(?:(?:only|the)\s+)*pages?\s+"
+    r"|what(?:'s|s|\s+is)\s+(?:in|on)\s+pages?\s+"
+    r"|(?:show|tell)\s+me\s+(?:what(?:'s|s|\s+is)\s+)?"
+    r"(?:in|on)\s+pages?\s+"
+    r"|explain\s+pages?\s+"
+    r")"
+    r"(?P<scope>[0-9]{1,4}(?:\s*(?:-|to)\s*[0-9]{1,4})?"
+    r"(?:\s*,\s*[0-9]{1,4}(?:\s*(?:-|to)\s*[0-9]{1,4})?)*)"
+    r"(?:\s+only)?"
+    r"(?:\s+(?:of|from)\s+(?:this|the)\s+(?:pdf|document|file|report))?",
+    re.IGNORECASE,
+)
 _UNKNOWN_VALUE = re.compile(
     r"^(?:(?:no|not|never|none|unknown|unavailable|undisclosed|unconfirmed|pending|see|refer)\b|"
     r"n/?a\b|tbd\b|to be (?:confirmed|determined|announced)\b)",
@@ -117,6 +133,18 @@ def _page_numbers(scope: str, count: int) -> list[int]:
             raise GroundedInputError(f"Choose pages between 1 and {count}.")
         pages.update(range(first, last + 1))
     return sorted(pages)
+
+
+def summary_scope(question: str) -> str | None:
+    """Return the requested report scope for explicit summary prompts."""
+    normalized = " ".join(question.strip().rstrip("?.!").split())
+    if _OVERVIEW_QUESTION.fullmatch(normalized):
+        return "all"
+    match = _PAGE_SUMMARY_QUESTION.fullmatch(normalized)
+    if match is None:
+        return None
+    scope = re.sub(r"\s*(?:-|to)\s*", "-", match["scope"], flags=re.IGNORECASE)
+    return re.sub(r"\s*,\s*", ",", scope)
 
 
 def _read_passages(pdf: fitz.Document, pages: list[int]) -> tuple[list[Passage], list[int]]:
@@ -218,8 +246,9 @@ def answer_pdf(data: bytes, question: str) -> GroundedAnswer:
 
     payload = prepare_pdf(data)
     question = " ".join(question.strip().rstrip("?.").split())
-    if _OVERVIEW_QUESTION.fullmatch(question):
-        return _report_answer(report_prepared(payload, "all", "medium"))
+    scope = summary_scope(question)
+    if scope is not None:
+        return _report_answer(report_prepared(payload, scope, "medium"))
     return answer_prepared(payload, question)
 
 

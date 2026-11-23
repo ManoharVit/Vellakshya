@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import math
-import os
 import re
 import unicodedata
 from array import array
@@ -23,6 +22,7 @@ from app.ai.grounded_questions import explicit_question_evidence
 from app.ai.search_terms import lexical_tokens
 from app.ai.section_evidence import carry_headings, context_passages, section_answer
 from app.ai.table_evidence import list_from_table
+from app.ai.telemetry import timed_stage
 
 ReportDepth = Literal["short", "medium", "long", "detailed"]
 _TOKEN = re.compile(r"[^\W_]+")
@@ -117,24 +117,26 @@ def prepare_pdf(data: bytes) -> str:
     """Extract and verify each document version before it becomes queryable."""
     with grounded._open_pdf(data) as pdf:
         pages = list(range(1, len(pdf) + 1))
-        raw, textless = grounded._read_passages(pdf, pages)
+        with timed_stage("extraction", "prepare_pdf", page_count=len(pages)):
+            raw, textless = grounded._read_passages(pdf, pages)
+            scans = grounded_summary.scanned_evidence(pdf, textless)
         verified: dict[int, str] = {}
         text_pages: dict[int, object] = {}
 
         def supported(items: list[Passage]) -> list[Passage]:
             return [item for item in items if verify_passage(pdf, item, verified, text_pages)]
 
-        passages = _remove_margin_boilerplate(pdf, supported(raw))
-        report_passages = []
-        scans = {}
-        report_passages = supported(grounded._report_passages(pdf, pages, passages))
-        scans = grounded_summary.scanned_evidence(pdf, textless)
-        if scans:
-            for number, scan in scans.items():
-                passages.extend(Passage(number, item.quote, item.heading) for item in scan.sources)
+        with timed_stage("verification", "prepare_pdf", passage_count=len(raw)):
+            passages = _remove_margin_boilerplate(pdf, supported(raw))
+            report_passages = supported(grounded._report_passages(pdf, pages, passages))
+            if scans:
+                for number, scan in scans.items():
+                    passages.extend(
+                        Passage(number, item.quote, item.heading) for item in scan.sources
+                    )
 
-        passages = carry_headings(passages)
-        contexts = supported(context_passages(passages))
+            passages = carry_headings(passages)
+            contexts = supported(context_passages(passages))
         by_page: dict[int, list[Passage]] = defaultdict(list)
         for context in contexts:
             by_page[context.page].append(context)
@@ -145,11 +147,11 @@ def prepare_pdf(data: bytes) -> str:
             and not p.in_example
             and not any(p.text in c.text for c in by_page[p.page])
         )
-        if grounded_summary.enabled():
-            contexts, vectors = _semantic_index(contexts)
-        else:
+        with timed_stage("embedding", "prepare_pdf", context_count=len(contexts)):
             vectors = [
-                generate_deterministic_embedding(search_text(f"{p.heading}\n{p.text}"), _VECTOR_DIM)
+                generate_deterministic_embedding(
+                    search_text(f"{p.heading}\n{p.text}"), _VECTOR_DIM
+                )
                 for p in contexts
             ]
         texts = [search_text(f"{item.heading}\n{item.text}") for item in contexts]
@@ -169,9 +171,7 @@ def prepare_pdf(data: bytes) -> str:
             terms=[dict(Counter(lexical_tokens(text))) for text in texts],
             vectors_b64=base64.b64encode(compact.tobytes()).decode("ascii"),
             vector_dim=dimension,
-            embedding_model=local_retrieval.EMBED_MODEL
-            if grounded_summary.enabled()
-            else "local-deterministic-hash-v1",
+            embedding_model="local-deterministic-hash-v1",
         ).model_dump_json()
 
 
@@ -189,7 +189,7 @@ def iter_vectors(prepared: PreparedPdf) -> Iterator[Sequence[float]]:
         yield from prepared.vectors
 
 
-def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
+def _find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
     """Fuse keyword and deterministic vector rankings within the supplied document."""
     words = set(lexical_tokens(search_text(question))) - {
         "how",
@@ -202,11 +202,15 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
         "often",
         "paper",
     }
-    vector = (
-        local_retrieval.embed([question], query=True)[0]
-        if prepared.embedding_model == local_retrieval.EMBED_MODEL
-        else generate_deterministic_embedding(question, _VECTOR_DIM)
-    )
+    contexts = prepared.contexts or prepared.passages
+    stored_vectors = list(iter_vectors(prepared))
+    if not stored_vectors:
+        stored_vectors = [
+            generate_deterministic_embedding(search_text(f"{p.heading}\n{p.text}"), _VECTOR_DIM)
+            for p in contexts
+        ]
+    vector_dim = len(stored_vectors[0]) if stored_vectors else _VECTOR_DIM
+    vector = generate_deterministic_embedding(question, vector_dim)
     if prepared.lexical_version != 1:
         prepared.terms = [
             dict(Counter(lexical_tokens(search_text(p.text))))
@@ -238,24 +242,16 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
         )
 
     keyword = sorted(range(count), key=lexical, reverse=True)
-    similarities = [
-        sum(a * b for a, b in zip(vector, v, strict=True)) for v in iter_vectors(prepared)
-    ]
+    similarities = [sum(a * b for a, b in zip(vector, v, strict=True)) for v in stored_vectors]
     dense = sorted(range(len(similarities)), key=similarities.__getitem__, reverse=True)
     scores: dict[int, float] = defaultdict(float)
     for ranking in (keyword[:20], dense[:20]):
         for rank, index in enumerate(ranking, 1):
             scores[index] += 1 / (60 + rank)
     contextual = [
-        (prepared.contexts or prepared.passages)[index]
+        contexts[index]
         for index in sorted(scores, key=scores.__getitem__, reverse=True)
-        if prepared.embedding_model != local_retrieval.EMBED_MODEL
-        or similarities[index] >= float(os.getenv("DOCUMENT_RETRIEVAL_MIN_COSINE", "0.60"))
-        or (
-            words
-            and sum(word in prepared.terms[index] for word in words) >= max(1, len(words) * 0.6)
-            and lexical(index) >= 1.0
-        )
+        if words and any(word in prepared.terms[index] for word in words) and lexical(index) > 0
     ][:12]  # Bound parent context before selecting complete source sentences.
     # Lexical sentence retrieval complements paragraph embeddings. A long abstract
     # can dilute a short list of dataset names or an isolated event/date field.
@@ -349,6 +345,16 @@ def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
     return windows[:12]
 
 
+def find_evidence(prepared: PreparedPdf, question: str) -> list[Passage]:
+    """Return ranked evidence and emit content-free retrieval timing."""
+    with timed_stage(
+        "retrieval",
+        "find_evidence",
+        context_count=len(prepared.contexts or prepared.passages),
+    ):
+        return _find_evidence(prepared, question)
+
+
 def _full_answer_requested(question: str) -> bool:
     return bool(
         re.search(
@@ -360,6 +366,13 @@ def _full_answer_requested(question: str) -> bool:
 
 
 def _checked_answer(
+    question: str, text: str, sources: list[Passage], prepared: PreparedPdf
+) -> grounded.GroundedAnswer | None:
+    with timed_stage("verification", "answer", source_count=len(sources)):
+        return _checked_answer_without_telemetry(question, text, sources, prepared)
+
+
+def _checked_answer_without_telemetry(
     question: str, text: str, sources: list[Passage], prepared: PreparedPdf
 ) -> grounded.GroundedAnswer | None:
     if (
@@ -401,36 +414,33 @@ def _relationship_evidence(question: str, passages: list[Passage]) -> list[Passa
 def answer_prepared(payload: str, question: str) -> grounded.GroundedAnswer:
     prepared = PreparedPdf.model_validate_json(payload)
     question = " ".join(question.strip().rstrip("?.").split())
-    section = section_answer(question, prepared.passages)
+    with timed_stage("retrieval", "answer", passage_count=len(prepared.passages)):
+        section = section_answer(question, prepared.passages)
     if section and _full_answer_requested(question):
         checked = _checked_answer(question, section[0], section[1], prepared)
         if checked:
-            return checked
-    listed = list_from_table(question, prepared.passages)
+            with timed_stage("generation", "answer", result_count=1):
+                return checked
+    with timed_stage("retrieval", "answer", passage_count=len(prepared.passages)):
+        listed = list_from_table(question, prepared.passages)
     if listed:
         checked = _checked_answer(question, listed[0], listed[1], prepared)
         if checked:
-            return checked
-    supported = (
-        _relationship_evidence(question, prepared.passages)
-        or explicit_question_evidence(question, prepared.passages)
-        or grounded._fact_evidence(question, prepared.passages)
-    )
+            with timed_stage("generation", "answer", result_count=1):
+                return checked
+    with timed_stage("retrieval", "answer", passage_count=len(prepared.passages)):
+        supported = (
+            _relationship_evidence(question, prepared.passages)
+            or explicit_question_evidence(question, prepared.passages)
+            or grounded._fact_evidence(question, prepared.passages)
+        )
     if supported:
         checked = _checked_answer(question, supported[0].text, supported[:1], prepared)
         if checked:
-            return checked
-    if prepared.embedding_model == local_retrieval.EMBED_MODEL:
-        candidates = section[1] if section else find_evidence(prepared, question)
-        selected = local_retrieval.select_answers(
-            question, [p for p in candidates if not p.in_example]
-        )
-        checked = _checked_answer(
-            question, "\n\n".join(p.text for p in selected), selected, prepared
-        )
-        if checked:
-            return checked
-    return grounded.GroundedAnswer(answer=grounded.CANNOT_ANSWER, citations=[])
+            with timed_stage("generation", "answer", result_count=1):
+                return checked
+    with timed_stage("generation", "answer", result_count=0):
+        return grounded.GroundedAnswer(answer=grounded.CANNOT_ANSWER, citations=[])
 
 
 def report_prepared(payload: str, scope: str, depth: ReportDepth) -> grounded.GroundedReport:
@@ -438,21 +448,27 @@ def report_prepared(payload: str, scope: str, depth: ReportDepth) -> grounded.Gr
     pages = grounded._page_numbers(scope, prepared.page_count)
     page_set = set(pages)
     limit = grounded._BUDGETS[depth]
-    candidates = grounded._report_candidates(
-        [p for p in prepared.passages if p.page in page_set and p.page not in prepared.scans],
-        pages,
-        limit,
-    )
-    ranked = grounded_summary.ranked_passages(
-        [p for p in prepared.report_passages if p.page in page_set], pages=len(pages)
-    )
-    return grounded.report_from_evidence(
-        prepared.page_count,
-        pages,
-        [number for number in prepared.textless_pages if number in page_set],
-        [grounded.PageQuote(page=p.page, quote=p.text) for p in candidates[:limit]],
-        ranked,
-        {number: item for number, item in prepared.scans.items() if number in page_set},
-        limit,
-        [p for p in prepared.passages if p.page in page_set],
-    )
+    with timed_stage("retrieval", "summary", page_count=len(pages)):
+        candidates = grounded._report_candidates(
+            [p for p in prepared.passages if p.page in page_set and p.page not in prepared.scans],
+            pages,
+            limit,
+        )
+        ranked = grounded_summary.ranked_passages(
+            [p for p in prepared.report_passages if p.page in page_set], pages=len(pages)
+        )
+    with timed_stage(
+        "generation",
+        "summary",
+        source_count=len(candidates[:limit]) + len(ranked),
+    ):
+        return grounded.report_from_evidence(
+            prepared.page_count,
+            pages,
+            [number for number in prepared.textless_pages if number in page_set],
+            [grounded.PageQuote(page=p.page, quote=p.text) for p in candidates[:limit]],
+            ranked,
+            {number: item for number, item in prepared.scans.items() if number in page_set},
+            limit,
+            [p for p in prepared.passages if p.page in page_set],
+        )

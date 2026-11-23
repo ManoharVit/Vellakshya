@@ -9,6 +9,7 @@ Benchmarks:
 from __future__ import annotations
 
 import time
+from hashlib import sha256
 
 import fitz
 from fastapi.testclient import TestClient
@@ -38,13 +39,42 @@ def _generate_synthetic_pdf(target_mb: float) -> bytes:
     return data
 
 
+def _generate_page_limited_pdf(page_count: int = 25) -> bytes:
+    """Generate an image-heavy benchmark PDF within the upload page limit."""
+    doc = fitz.open()
+    for page_index in range(page_count):
+        page = doc.new_page(width=612, height=792)
+        page.insert_text(
+            fitz.Point(72, 50),
+            f"Page-limited performance benchmark {page_index + 1}",
+        )
+        if page_index < 3:
+            sample_count = 256 * 256 * 3
+            blocks = []
+            block_index = 0
+            while sum(map(len, blocks)) < sample_count:
+                blocks.append(sha256(f"{page_index}:{block_index}".encode()).digest())
+                block_index += 1
+            samples = b"".join(blocks)[:sample_count]
+            pixmap = fitz.Pixmap(fitz.csRGB, 256, 256, samples, False)
+            page.insert_image(fitz.Rect(72, 90, 328, 346), pixmap=pixmap)
+
+    data = doc.tobytes(deflate=False)
+    doc.close()
+    return data
+
+
 def test_benchmark_1mb_pdf_performance():
     """
-    Benchmark 1 MB PDF: Measure open, render, edit-save, and API inspection latencies.
+    Benchmark a roughly 1 MB, 25-page PDF within the upload policy.
     """
-    pdf_bytes = _generate_synthetic_pdf(1.0)
+    pdf_bytes = _generate_page_limited_pdf()
     actual_mb = len(pdf_bytes) / (1024 * 1024)
     assert actual_mb >= 0.5
+
+    policy_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    assert policy_doc.page_count == 25
+    policy_doc.close()
 
     # 1. Open latency
     t0 = time.perf_counter()

@@ -12,7 +12,6 @@ import time
 from typing import Annotated, Literal
 
 import anyio
-import httpx
 from anyio import CapacityLimiter, to_process
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -22,14 +21,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column, undefer
 
 from app.ai.grounded import (
-    _OVERVIEW_QUESTION,
     GroundedAnswer,
     GroundedInputError,
     GroundedReport,
     _report_answer,
+    summary_scope,
 )
 from app.ai.prepared_pdf import ReportDepth, answer_prepared, prepare_pdf, report_prepared
+from app.ai.telemetry import timed_stage
 from app.core.config import MAX_UPLOAD_SIZE_BYTES
+from app.core.pdf_upload import check_pdf_upload
 from app.models.db import Base, SessionLocal
 
 router = APIRouter(prefix="/api/ai/workspace-documents", tags=["PDF workspace"])
@@ -40,7 +41,20 @@ _LEASE = 630
 _POLL = 0.5
 _SESSION = re.compile(r"[a-f0-9]{64}")
 _index_slot = CapacityLimiter(1)
-_summary_slot = CapacityLimiter(1)
+
+
+def _bounded_summary_concurrency(value: str | None) -> int:
+    try:
+        requested = int(value or "3")
+    except ValueError:
+        requested = 3
+    return min(4, max(2, requested))
+
+
+SUMMARY_CONCURRENCY = _bounded_summary_concurrency(
+    os.getenv("DOCUMENT_SUMMARY_CONCURRENCY")
+)
+_summary_slot = CapacityLimiter(SUMMARY_CONCURRENCY)
 _queries = CapacityLimiter(2)
 WorkspaceSession = Annotated[str, Header(alias="X-Workspace-Session")]
 WorkerStage = Literal["indexing", "summarizing"]
@@ -155,24 +169,18 @@ def upload_pdf(file: Annotated[UploadFile, File()], session: WorkspaceSession) -
         raise HTTPException(413, "The PDF exceeds the 30 MiB upload limit.")
     if b"%PDF-" not in data[:1024]:
         raise HTTPException(422, "Upload a readable PDF.")
+    check_pdf_upload(data)
     configuration = json.dumps(
         {
-            k: os.getenv(k, "")
-            for k in (
-                "DOCUMENT_AI_PROVIDER",
-                "DOCUMENT_AI_URL",
-                "DOCUMENT_EMBED_MODEL",
-                "DOCUMENT_CHAT_MODEL",
-                "DOCUMENT_RETRIEVAL_MIN_COSINE",
-                "DOCUMENT_OCR_LANGUAGES",
-                "VELLAKSHYA_SUMMARY_TESSDATA",
-                "VELLAKSHYA_LOCAL_SUMMARY",
-            )
+            "document_ai_provider": "none",
+            "retrieval_min_cosine": os.getenv("DOCUMENT_RETRIEVAL_MIN_COSINE", "0.60"),
+            "ocr_languages": os.getenv("DOCUMENT_OCR_LANGUAGES", "eng"),
+            "summary_tessdata": os.getenv("VELLAKSHYA_SUMMARY_TESSDATA", ""),
         },
         sort_keys=True,
     ).encode()
     document_id = hashlib.sha256(
-        b"document-pipeline-v8" + configuration + owner.encode() + hashlib.sha256(data).digest()
+        b"document-pipeline-v9" + configuration + owner.encode() + hashlib.sha256(data).digest()
     ).hexdigest()
     now = time.time()
     with SessionLocal() as db:
@@ -258,26 +266,40 @@ def _read_summary(doc: WorkspaceDocument) -> GroundedReport:
 async def ask_document(doc_id: str, session: WorkspaceSession, request: Question) -> GroundedAnswer:
     owner = _owner(session)
     question = " ".join(request.question.strip().rstrip("?.").split())
-    if _OVERVIEW_QUESTION.fullmatch(question):
+    scope = summary_scope(question)
+    if scope == "all":
         doc = await anyio.to_thread.run_sync(_lookup, doc_id, owner, "summary")
         return _report_answer(_read_summary(doc))
     doc = await anyio.to_thread.run_sync(_lookup, doc_id, owner, "evidence")
     _check_failure(doc)
     if doc.evidence is None:
         raise HTTPException(409, "The PDF is still being indexed.")
-    cached = await anyio.to_thread.run_sync(_cached_answer, doc_id, question)
-    if cached is not None:
-        return cached
+    if scope is None:
+        cached = await anyio.to_thread.run_sync(_cached_answer, doc_id, question)
+        if cached is not None:
+            return cached
     try:
-        result = await to_process.run_sync(
-            answer_prepared, doc.evidence, question, limiter=_queries
-        )
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
-        raise HTTPException(
-            503, "The local search model is unavailable. Try again shortly."
-        ) from error
+        if scope is not None:
+            report = await to_process.run_sync(
+                report_prepared,
+                doc.evidence,
+                scope,
+                "medium",
+                cancellable=True,
+                limiter=_queries,
+            )
+            result = _report_answer(report)
+        else:
+            result = await to_process.run_sync(
+                answer_prepared, doc.evidence, question, limiter=_queries
+            )
+    except GroundedInputError as error:
+        raise HTTPException(422, str(error)) from error
+    except (ValueError, KeyError, TypeError) as error:
+        raise HTTPException(503, "PDF analysis failed. Try again shortly.") from error
     await anyio.to_thread.run_sync(_lookup, doc_id, owner)
-    await anyio.to_thread.run_sync(_save_answer, doc_id, owner, question, result)
+    if scope is None:
+        await anyio.to_thread.run_sync(_save_answer, doc_id, owner, question, result)
     return result
 
 
@@ -308,7 +330,7 @@ async def get_report(
     return result
 
 
-def _claim(stage: WorkerStage) -> tuple[str, str, str, bytes | str | None] | None:
+def _claim(stage: WorkerStage) -> tuple[str, WorkerStage, str, bytes | str | None] | None:
     now = time.time()
     queued = "queued" if stage == "indexing" else "indexed"
     with SessionLocal() as db:
@@ -378,29 +400,32 @@ def _purge() -> None:
         db.commit()
 
 
-async def _run_claim(doc_id: str, stage: str, lease: str, payload: bytes | str | None) -> None:
+async def _run_claim(
+    doc_id: str, stage: WorkerStage, lease: str, payload: bytes | str | None
+) -> None:
     values: dict[str, str | None] = {}
     try:
-        with anyio.fail_after(_STAGE_TIMEOUT):
-            if stage == "indexing" and isinstance(payload, bytes):
-                result = await to_process.run_sync(
-                    prepare_pdf, payload, cancellable=True, limiter=_index_slot
-                )
-                next_stage, values = (
-                    "indexed",
-                    {
-                        "evidence": result,
-                        "pdf_data": None,
-                        "retrieval_mode": json.loads(result)["embedding_model"],
-                    },
-                )
-            elif stage == "summarizing" and isinstance(payload, str):
-                result = await to_process.run_sync(
-                    _write_summary, payload, cancellable=True, limiter=_summary_slot
-                )
-                next_stage, values = "ready", {"summary": result}
-            else:
-                return
+        with timed_stage(stage, "workspace_job", document_id=doc_id[:12]):
+            with anyio.fail_after(_STAGE_TIMEOUT):
+                if stage == "indexing" and isinstance(payload, bytes):
+                    result = await to_process.run_sync(
+                        prepare_pdf, payload, cancellable=True, limiter=_index_slot
+                    )
+                    next_stage, values = (
+                        "indexed",
+                        {
+                            "evidence": result,
+                            "pdf_data": None,
+                            "retrieval_mode": json.loads(result)["embedding_model"],
+                        },
+                    )
+                elif stage == "summarizing" and isinstance(payload, str):
+                    result = await to_process.run_sync(
+                        _write_summary, payload, cancellable=True, limiter=_summary_slot
+                    )
+                    next_stage, values = "ready", {"summary": result}
+                else:
+                    return
     except GroundedInputError:
         next_stage, values = "invalid_pdf", {"pdf_data": None}
     except Exception as error:
@@ -424,3 +449,10 @@ async def run_workspace_worker(stage: WorkerStage) -> None:
         except Exception:
             logger.exception("Could not process a PDF workspace job.")
             await anyio.sleep(2)
+
+
+def start_workspace_workers(tasks: anyio.abc.TaskGroup) -> None:
+    """Start one indexer and a bounded batch of concurrent summary workers."""
+    tasks.start_soon(run_workspace_worker, "indexing")
+    for _ in range(SUMMARY_CONCURRENCY):
+        tasks.start_soon(run_workspace_worker, "summarizing")

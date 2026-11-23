@@ -9,7 +9,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     tesseract-ocr-eng \
     fonts-dejavu-core \
+    fonts-liberation2 \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
+    fonts-noto-core \
     fonts-noto-cjk \
+    fonts-open-sans \
+    fonts-roboto \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

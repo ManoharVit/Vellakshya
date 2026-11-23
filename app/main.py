@@ -18,13 +18,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from app.core.pdf_upload import check_pdf_upload
+
 try:
     from app.ai.router import router as ai_router
     from app.ai.workspace_documents import router as workspace_ai_router
-    from app.ai.workspace_documents import run_workspace_worker
+    from app.ai.workspace_documents import start_workspace_workers
 except (ImportError, ModuleNotFoundError):
     ai_router = None
     workspace_ai_router = None
+    start_workspace_workers = None
 from app.api.collaboration_ws import router as collaboration_ws_router
 from app.api.v2_documents import router as v2_documents_router
 from app.core.config import STATIC_DIR, config
@@ -61,8 +64,7 @@ async def lifespan(app: FastAPI):
     try:
         async with anyio.create_task_group() as tasks:
             if workspace_ai_router is not None:
-                tasks.start_soon(run_workspace_worker, "indexing")
-                tasks.start_soon(run_workspace_worker, "summarizing")
+                start_workspace_workers(tasks)
             try:
                 yield
             finally:
@@ -338,6 +340,7 @@ async def queue_convert_pdf_to_html(
     pdf_bytes = await file.read()
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    check_pdf_upload(pdf_bytes)
 
     task = "html_semantic" if mode == "semantic" else "html_fixed"
     user = _resolve_user(None, None)
@@ -374,6 +377,7 @@ async def queue_convert_pdf_to_images(
     pdf_bytes = await file.read()
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    check_pdf_upload(pdf_bytes)
 
     user = _resolve_user(token, authorization)
     owner_id = user["email"] if user else "anonymous"
@@ -538,6 +542,7 @@ async def convert_pdf_to_html(
     pdf_bytes = await file.read()
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    check_pdf_upload(pdf_bytes)
 
     title = Path(file.filename or "document").stem
     if mode == "semantic":
@@ -560,6 +565,7 @@ async def convert_pdf_to_images(
     Renders every PDF page into images bundled in a ZIP archive.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     zip_bytes = converter.pdf_to_images_zip(pdf_bytes, dpi=dpi, img_format=format)
     return Response(
         content=zip_bytes,
@@ -580,6 +586,8 @@ async def convert_images_to_pdf(
     images_data = []
     for f in files:
         data = await f.read()
+        if b"%PDF-" in data[:1024]:
+            check_pdf_upload(data)
         images_data.append((f.filename or "image.png", data))
 
     pdf_bytes = converter.images_to_pdf(images_data)
@@ -604,6 +612,7 @@ async def convert_pdf_to_markdown(
     Extracts text as structured Markdown via PyMuPDF4LLM ML layout or heuristic block extraction.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     md_content = converter.pdf_to_markdown(pdf_bytes, engine=engine)
     return {"filename": file.filename, "markdown": md_content, "engine_used": engine}
 
@@ -626,6 +635,7 @@ async def convert_pdf_to_docx(
       2. Pandoc pipeline: Markdown AST -> Pandoc with custom reference.docx template.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     ref_bytes = await reference_docx.read() if reference_docx else None
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     try:
@@ -669,6 +679,7 @@ async def classify_pdf_document(
     pdf_bytes = await file.read()
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    check_pdf_upload(pdf_bytes)
 
     result = ocr.classify_document(pdf_bytes)
     return result
@@ -687,6 +698,7 @@ async def make_pdf_searchable(
     pdf_bytes = await file.read()
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    check_pdf_upload(pdf_bytes)
 
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     searchable_pdf, stats = ocr.ocr_lane.make_searchable_pdf(
@@ -717,6 +729,8 @@ async def merge_pdf_files(
     Merges multiple PDF documents in given order.
     """
     pdf_bytes_list = [await f.read() for f in files]
+    for pdf_bytes in pdf_bytes_list:
+        check_pdf_upload(pdf_bytes)
     merged = organizer.merge_pdfs(pdf_bytes_list)
     first_stem = Path(files[0].filename or "document").stem if files else "document"
     return Response(
@@ -737,6 +751,7 @@ async def split_pdf(
     Splits PDF by specified page ranges.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     parts = organizer.split_pdf_by_ranges(pdf_bytes, ranges)
     if not parts:
         raise HTTPException(status_code=400, detail="Invalid page ranges specified.")
@@ -775,6 +790,7 @@ async def rotate_pdf_pages(
     Rotates all or selected pages by 90, 180, or 270 degrees.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
     doc.close()
@@ -798,6 +814,7 @@ async def delete_pdf_pages(
     Deletes specified pages from the PDF.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     page_list = organizer.parse_page_spec(pages)
     if not page_list:
         raise HTTPException(
@@ -828,6 +845,7 @@ async def reorder_pdf_pages(
     Reorders pages based on provided sequence.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     order_list = [int(p.strip()) for p in order.split(",") if p.strip()]
     reordered = organizer.reorder_pages(pdf_bytes, new_order=order_list)
     return Response(
@@ -848,6 +866,7 @@ async def extract_pdf_pages(
     Extracts specified pages into a fresh PDF.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     page_list = organizer.parse_page_spec(pages)
     if not page_list:
         raise HTTPException(
@@ -881,6 +900,7 @@ async def crop_pdf_pages(
     or margin trim distances (top, bottom, left, right in points).
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     cropped = organizer.crop_pages(
         pdf_bytes,
@@ -920,6 +940,7 @@ async def add_watermark(
     Adds semi-transparent watermark text across pages.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     watermarked = editor.add_text_watermark(
         pdf_bytes, text=text, opacity=opacity, font_size=font_size, angle=angle
     )
@@ -943,6 +964,7 @@ async def add_page_numbers(
     Adds dynamic page numbering / Bates numbering.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     paginated = editor.add_page_numbers(
         pdf_bytes, position=position, format_pattern=pattern, font_size=font_size
     )
@@ -965,6 +987,7 @@ async def add_header_footer(
     Adds header and footer text across all pages.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     modified = editor.add_header_footer(pdf_bytes, header_text=header, footer_text=footer)
     return Response(
         content=modified,
@@ -984,6 +1007,7 @@ async def highlight_terms(
     Highlights search keywords inside the PDF.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     term_list = [t.strip() for t in terms.split(",") if t.strip()]
     highlighted = editor.highlight_search_terms(pdf_bytes, terms=term_list)
     return Response(
@@ -1028,6 +1052,7 @@ async def replace_pdf_text(
     rect: Optional[str] = Form(None),
     page_num: Optional[int] = Form(None),
     preserve_style: bool = Form(True),
+    allow_metric_fallback: bool = Form(False),
     override_color: bool = Form(False),
     override_size: bool = Form(False),
     cover_box: bool = Form(False),
@@ -1043,6 +1068,7 @@ async def replace_pdf_text(
     import json
 
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     parsed_color = editor.hex_to_rgb(color) if color and color.strip() and color != "auto" else None
     parsed_rect = _parse_rect_param(rect)
@@ -1054,6 +1080,9 @@ async def replace_pdf_text(
             if isinstance(parsed, list):
                 for r in parsed:
                     r_preserve = bool(r.get("preserve_style", preserve_style))
+                    r_allow_metric_fallback = (
+                        r.get("allow_metric_fallback", allow_metric_fallback) is True
+                    )
                     r_override_col = bool(r.get("override_color", override_color))
                     r_override_sz = bool(r.get("override_size", override_size))
                     r_cover_box = bool(r.get("cover_box", cover_box))
@@ -1097,6 +1126,7 @@ async def replace_pdf_text(
                             "rect": r_rect,
                             "page_num": r_page,
                             "preserve_style": r_preserve,
+                            "allow_metric_fallback": r_allow_metric_fallback,
                             "override_color": r_override_col,
                             "override_size": r_override_sz,
                             "cover_box": r_cover_box,
@@ -1118,6 +1148,7 @@ async def replace_pdf_text(
                 "rect": parsed_rect,
                 "page_num": page_num,
                 "preserve_style": preserve_style,
+                "allow_metric_fallback": allow_metric_fallback,
                 "override_color": override_color,
                 "override_size": override_size,
                 "cover_box": cover_box,
@@ -1130,6 +1161,7 @@ async def replace_pdf_text(
         rules=rule_list,
         pages=page_list,
         preserve_style=preserve_style,
+        allow_metric_fallback=allow_metric_fallback,
         cover_box=cover_box,
         match_case=match_case,
     )
@@ -1162,6 +1194,7 @@ async def insert_pdf_text(
     Inserts a custom text box onto the specified page at point coordinates (x, y).
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     rgb_color = editor.hex_to_rgb(color)
     bg_color = (1.0, 1.0, 1.0) if bg_fill else None
     modified = editor.insert_text_block(
@@ -1196,6 +1229,7 @@ async def whiteout_pdf_area(
     Erases and whites out a rectangular region on a specified page.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     modified = editor.whiteout_area(pdf_bytes, page_num=page, x0=x0, y0=y0, x1=x1, y1=y1)
     return Response(
         content=modified,
@@ -1223,6 +1257,7 @@ async def encrypt_document(
     Secures PDF with AES-256 standard encryption.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     encrypted = security.encrypt_pdf(
         pdf_bytes,
         user_password=password,
@@ -1248,6 +1283,7 @@ async def decrypt_document(
     Removes password security from PDF.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     try:
         decrypted = security.decrypt_pdf(pdf_bytes, password=password)
     except ValueError as e:
@@ -1271,6 +1307,7 @@ async def redact_document(
     Permanently blacks out and wipes sensitive text streams from the document.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     term_list = [t.strip() for t in terms.split(",") if t.strip()]
     redacted, count = security.redact_text_permanently(pdf_bytes, terms_to_redact=term_list)
     return Response(
@@ -1291,6 +1328,7 @@ async def sanitize_document(
     Strips all metadata, tracking stamps, and annotations to sanitize the PDF.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     sanitized = security.sanitize_document(pdf_bytes)
     return Response(
         content=sanitized,
@@ -1314,6 +1352,7 @@ async def list_form_fields(
     Inspects all interactive AcroForm fields in the PDF.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     fields = forms.get_form_fields(pdf_bytes)
     return {"field_count": len(fields), "fields": fields}
 
@@ -1327,6 +1366,7 @@ async def fill_form_fields(
     Fills interactive AcroForm fields with provided data dictionary.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     field_data = json.loads(data_json)
     filled = forms.fill_form_fields(pdf_bytes, field_data)
     return Response(
@@ -1351,6 +1391,7 @@ async def inspect_document(
     Provides deep structural analysis: metadata, dimensions, encryption, TOC, fonts, and images.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     info = inspection.inspect_pdf(pdf_bytes)
     return info
 
@@ -1369,6 +1410,7 @@ async def update_metadata(
     Updates PDF document metadata.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     updates = {
         "title": title,
         "author": author,
@@ -1399,6 +1441,7 @@ async def delete_metadata(
     If fields is provided (comma-separated), clears only those specific fields.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     field_list = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
     cleared = inspection.delete_metadata(pdf_bytes, field_list)
     return Response(
@@ -1426,6 +1469,7 @@ async def sign_document(
     Digitally signs a PDF document, affixing visual stamp and cryptographic digest.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     signed_bytes = signatures.sign_pdf(pdf_bytes, signer_name, reason, location)
     return Response(
         content=signed_bytes,
@@ -1444,6 +1488,7 @@ async def verify_signature(
     Verifies digital signature integrity, detecting any content tampering or modification.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     result = signatures.verify_pdf_signature(pdf_bytes)
     return result
 
@@ -1459,6 +1504,7 @@ async def merge_concurrent_edits(
     Merges concurrent comments from multiple users without lost updates or duplicate comments.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     comments_a = json.loads(user_a_comments)
     comments_b = json.loads(user_b_comments)
     merged_bytes, summary = collaboration.merge_concurrent_comments(
@@ -1484,6 +1530,7 @@ async def sync_offline_actions(
     Replays queued mutations executed on mobile/offline clients upon reconnection.
     """
     pdf_bytes = await file.read()
+    check_pdf_upload(pdf_bytes)
     queue = json.loads(actions_queue)
     synced_bytes, summary = collaboration.sync_offline_actions(
         pdf_bytes, queue, current_version=current_version
@@ -1514,6 +1561,7 @@ async def validate_document_security(
             status_code=400,
             detail=validation_report,
         )
+    check_pdf_upload(pdf_bytes)
     return validation_report
 
 
@@ -1626,6 +1674,7 @@ async def upload_managed_document(
     pdf_bytes = await file.read()
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
+    check_pdf_upload(pdf_bytes)
 
     doc_id = secrets.token_hex(12)
     owner = user["email"] if user else "anonymous"
@@ -1749,6 +1798,7 @@ async def edit_managed_document(
         raise HTTPException(status_code=403, detail="Viewer role cannot edit restricted files.")
 
     new_bytes = await file.read()
+    check_pdf_upload(new_bytes)
     try:
         updated = auth.update_document_content(doc_id, new_bytes, expected_version=base_version)
         return updated

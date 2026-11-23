@@ -1,7 +1,7 @@
 {
   "name": "Vellakshya PDF Workstation",
   "short_name": "Vellakshya",
-  "description": "Enterprise-grade, privacy-first PDF workstation with local-first AI intelligence and verifiable citations.",
+  "description": "Enterprise-grade, privacy-first PDF workstation with deterministic local document analysis and verifiable citations.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0B1220",

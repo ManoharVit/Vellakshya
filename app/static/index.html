@@ -4,13 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Vellakshya - Professional PDF Workstation &amp; Document Intelligence</title>
-    <meta name="description" content="Vellakshya is an enterprise-grade, privacy-first PDF workstation. Edit, convert, organize, summarize, and translate documents with local-first AI and verifiable citations.">
+    <meta name="description" content="Vellakshya is an enterprise-grade, privacy-first PDF workstation. Edit, convert, organize, summarize, and analyze documents with deterministic local processing and verifiable citations.">
 
     <!-- Open Graph / Social Sharing -->
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://vellakshya-gcp.web.app/">
     <meta property="og:title" content="Vellakshya - Professional PDF Workstation &amp; Document Intelligence">
-    <meta property="og:description" content="Enterprise-grade, privacy-first PDF workstation. Edit, convert, organize, summarize, and translate documents with local-first AI and verifiable citations.">
+    <meta property="og:description" content="Enterprise-grade, privacy-first PDF workstation with deterministic local document analysis and verifiable citations.">
     <meta property="og:image" content="https://vellakshya-gcp.web.app/brand/og-image.png">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
@@ -20,7 +20,7 @@
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:url" content="https://vellakshya-gcp.web.app/">
     <meta name="twitter:title" content="Vellakshya - Professional PDF Workstation">
-    <meta name="twitter:description" content="Enterprise-grade, privacy-first PDF workstation with local-first AI and verifiable citations.">
+    <meta name="twitter:description" content="Enterprise-grade, privacy-first PDF workstation with deterministic local document analysis and verifiable citations.">
     <meta name="twitter:image" content="https://vellakshya-gcp.web.app/brand/og-image.png">
 
     <!-- Icons & Manifest -->
@@ -93,9 +93,9 @@
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
                             <span>Security</span>
                         </button>
-                        <button type="button" class="status-shortcut-btn" id="btnToggleAiChat" title="Chat with Document (AI Assistant)">
+                        <button type="button" class="status-shortcut-btn" id="btnToggleAiChat" title="Open PDF Analysis">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3z"/></svg>
-                            <span>AI Chat</span>
+                            <span>PDF Analysis</span>
                         </button>
                         <button type="button" class="status-shortcut-btn" id="btnToggleSidebarShortcut" title="Toggle Navigation Sidebar">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
@@ -116,9 +116,9 @@
 
         <div class="header-right">
             <div class="header-actions">
-                <button type="button" class="btn-hdr-action btn-hdr-ai-chat" id="btnHeaderAiChat" title="Chat with Document (AI Assistant)">
+                <button type="button" class="btn-hdr-action btn-hdr-ai-chat" id="btnHeaderAiChat" title="Open PDF Analysis">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3z"/></svg>
-                    <span class="btn-hdr-text">AI Chat</span>
+                    <span class="btn-hdr-text">PDF Analysis</span>
                 </button>
                 <button type="button" class="btn-hdr-action" id="btnHeaderUndo" disabled title="Undo last action">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
@@ -323,7 +323,7 @@
             <ul class="sidebar-nav">
                 <li class="nav-item" data-tool="ai-chat">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-                    <span>Chat with Document</span>
+                    <span>PDF Analysis</span>
                 </li>
                 <li class="nav-item" data-tool="analytics">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="12" x2="12" y1="18" y2="12"/><line x1="8" x2="8" y1="18" y2="15"/><line x1="16" x2="16" y1="18" y2="9"/></svg>
@@ -331,7 +331,7 @@
                 </li>
                 <li class="nav-item" data-tool="summarizer">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3z"/></svg>
-                    <span>Smart Summarizer</span>
+                    <span>Extractive Summary</span>
                 </li>
                 <li class="nav-item" data-tool="translate">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
@@ -546,7 +546,7 @@
                                 </svg>
                             </div>
                             <h3 class="empty-state-title">Drop PDF or Office Document to begin</h3>
-                            <p class="empty-state-desc pdf-dropzone__description">Supports PDF, Word (.docx), Excel (.xlsx), CSV, and Markdown (up to 30 MB)</p>
+                            <p class="empty-state-desc pdf-dropzone__description">Supports PDF, Word (.docx), Excel (.xlsx), CSV, and Markdown (up to 30 MB). PDFs may contain up to 25 pages.</p>
                             <button type="button" class="btn-choose-pdf" id="btnEmptyChoosePdf" aria-label="Choose file from your device">
                                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                                 <span>Choose Document</span>
@@ -730,18 +730,18 @@
         </div>
     </aside>
 
-    <!-- AI Chat & Document Q&A Sidecar Drawer (Milestone 2) -->
+    <!-- PDF Analysis and evidence Q&A sidecar drawer -->
     <aside class="app-drawer ai-chat-drawer" id="drawerAiChat" style="display: none;">
         <div class="drawer-header">
             <div class="drawer-title">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--accent);" aria-hidden="true"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3z"/></svg>
-                <span>AI Document Assistant</span>
+                <span>PDF Analysis</span>
             </div>
             <div style="display: flex; align-items: center; gap: 8px;">
                 <button type="button" class="btn-drawer-action" id="btnClearChatHistory" title="Clear Chat History">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
                 </button>
-                <button type="button" class="btn-drawer-close" id="btnCloseAiChat" title="Close AI Chat drawer">&times;</button>
+                <button type="button" class="btn-drawer-close" id="btnCloseAiChat" title="Close PDF Analysis">&times;</button>
             </div>
         </div>
 

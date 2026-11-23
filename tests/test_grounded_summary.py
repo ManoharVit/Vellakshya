@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import json
-
-import httpx
 import pymupdf
 import pytest
 
@@ -17,35 +14,10 @@ from app.ai.grounded_summary import (
 )
 
 
-def test_model_findings_require_valid_source_ids_figures_and_second_check() -> None:
-    recorded = []
-    responses = [
-        {
-            "findings": [
-                {"text": "Only transport is covered by the 47-credit approval.", "source_ids": [0]},
-                {"text": "The approval provides 81 credits for transport.", "source_ids": [0]},
-                {"text": "The archive opens in March.", "source_ids": [99]},
-                {
-                    "text": "The committee approved 47 credits for all transport and labor.",
-                    "source_ids": [0],
-                },
-            ]
-        },
-        {"supported_finding_ids": [0]},
-    ]
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        recorded.append(json.loads(request.content))
-        return httpx.Response(200, json={"message": {"content": json.dumps(responses.pop(0))}})
-
-    source = Source(487, "The committee approved 47 credits. The approval covers transport only.")
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        findings = _explain(client, [source], 6)
-    assert findings == [("Only transport is covered by the 47-credit approval.", [source])]
-    checked = json.loads(recorded[1]["messages"][1]["content"])["findings"]
-    assert [item["id"] for item in checked] == [0, 1]
-    assert "81" not in json.dumps(checked)
-    assert len(recorded) == 2
+def test_model_assisted_findings_are_disabled() -> None:
+    source = Source(487, "The committee approved 47 credits.")
+    with pytest.raises(RuntimeError, match="disabled"):
+        _explain(object(), [source], 6)
 
 
 def test_summary_sources_filter_repeated_numbered_entries_and_keep_late_facts() -> None:

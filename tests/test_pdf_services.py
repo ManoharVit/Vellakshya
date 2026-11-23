@@ -186,6 +186,39 @@ def test_insert_text_block():
     doc.close()
 
 
+def test_insert_text_block_keeps_requested_position_over_existing_content():
+    with fitz.open() as source:
+        page = source.new_page(width=612, height=792)
+        page.insert_text((130, 260), "Existing text at requested position")
+        pdf = source.tobytes()
+
+    modified = editor.insert_text_block(
+        pdf,
+        page_num=1,
+        text="INSERT DIAGNOSTIC",
+        x=130,
+        y=260,
+        font_size=12,
+        bg_fill_color=(1.0, 1.0, 1.0),
+    )
+
+    with fitz.open(stream=modified, filetype="pdf") as output:
+        spans = [
+            span
+            for block in output[0].get_text("dict")["blocks"]
+            for line in block.get("lines", [])
+            for span in line["spans"]
+        ]
+        inserted = next(span for span in spans if span["text"] == "INSERT DIAGNOSTIC")
+        assert tuple(inserted["origin"]) == (130.0, 260.0)
+        backgrounds = [
+            drawing["rect"]
+            for drawing in output[0].get_drawings()
+            if drawing.get("fill") == (1.0, 1.0, 1.0)
+        ]
+        assert backgrounds[-1].x1 < 300
+
+
 def test_whiteout_area():
     pdf = create_sample_pdf(num_pages=1)
     modified = editor.whiteout_area(pdf, page_num=1, x0=40, y0=70, x1=300, y1=95)

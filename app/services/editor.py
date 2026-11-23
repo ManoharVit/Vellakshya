@@ -9,6 +9,8 @@ from typing import Optional
 
 import fitz  # PyMuPDF
 
+from app.services.pdf_fonts import OriginalFontError, OriginalFonts
+
 
 class PdfEditError(ValueError):
     """The requested edit cannot be made without clipping or corrupting page content."""
@@ -35,6 +37,13 @@ def _writing_font(page, text, preferred="helv"):
                 page.insert_font(fontname=name, fontbuffer=font.buffer)
                 return name, font
     raise PdfEditError("A font covering these characters is required. Configure PDF_UNICODE_FONT.")
+
+
+def _preserved_font(fonts, span, text):
+    try:
+        return fonts.resolve(span, text)
+    except OriginalFontError as error:
+        raise PdfEditError(str(error)) from error
 
 
 def _wrapped_lines(text, font, size, width):
@@ -79,16 +88,17 @@ def _expand_text_space(page, start, amount, left, right):
                         "The expanded paragraph would overlap the footer. Convert to Word to repaginate this layout."
                     )
                 records.append(span)
+    fonts = OriginalFonts(page)
+    resolved = [_preserved_font(fonts, span, span["text"]) for span in records]
     for span in records:
         page.add_redact_annot(fitz.Rect(span["bbox"]), fill=None)
     if records:
         page.apply_redactions(images=0, graphics=0)
-    for span in records:
+    for font_name, font in fonts.metrics.items():
+        page.insert_font(fontname=font_name, fontbuffer=font.buffer)
+    for span, (font_name, _) in zip(records, resolved):
         color = span.get("color", 0)
         rgb = ((color >> 16 & 255) / 255, (color >> 8 & 255) / 255, (color & 255) / 255)
-        font_name, _ = _writing_font(
-            page, span["text"], _map_to_standard_pdf_font(span["font"], span.get("flags", 0))
-        )
         page.insert_text(
             (span["origin"][0], span["origin"][1] + amount),
             span["text"],
@@ -297,12 +307,14 @@ def _extract_page_spans(page: fitz.Page) -> list[dict]:
     """
     spans = []
     text_dict = page.get_text("dict")
-    for block in text_dict.get("blocks", []):
+    for block_index, block in enumerate(text_dict.get("blocks", [])):
         if block.get("type") != 0:
             continue
-        for line in block.get("lines", []):
+        for line_index, line in enumerate(block.get("lines", [])):
             for span in line.get("spans", []):
-                spans.append(span)
+                span_info = dict(span)
+                span_info["_line_key"] = (block_index, line_index)
+                spans.append(span_info)
     return spans
 
 
@@ -466,6 +478,7 @@ def replace_text_batch(
     fill_bg_color: Optional[tuple[float, float, float]] = None,
     pages: Optional[list[int]] = None,
     preserve_style: bool = True,
+    allow_metric_fallback: bool = False,
     cover_box: bool = False,
     match_case: bool = False,
 ) -> ReplaceResult:
@@ -505,6 +518,9 @@ def replace_text_batch(
         rule_rect = rule.get("rect")
         rule_page = rule.get("page_num") or rule.get("page")
         rule_preserve_style = bool(rule.get("preserve_style", preserve_style))
+        rule_allow_metric_fallback = (
+            rule.get("allow_metric_fallback", allow_metric_fallback) is True
+        )
         override_color = bool(rule.get("override_color", False))
         override_size = bool(rule.get("override_size", False))
         rule_cover_box = bool(rule.get("cover_box", cover_box))
@@ -547,6 +563,7 @@ def replace_text_batch(
 
             # Extract page structure and word blocks BEFORE modifying page
             spans = _extract_page_spans(page)
+            fonts = OriginalFonts(page, allow_metric_fallback=rule_allow_metric_fallback)
             page_words = page.get_text("words")
             max_allowed_x = page.rect.width - 36.0  # 0.5 in right margin
 
@@ -557,7 +574,9 @@ def replace_text_batch(
             match_data: list[dict] = []
             for r in sorted_rects:
                 best_span = _find_matching_span(r, spans) if spans else None
-                if best_span and (rule_preserve_style or not font_name_override):
+                if best_span and rule_preserve_style:
+                    final_font, measured_font = _preserved_font(fonts, best_span, replacement)
+                elif best_span and not font_name_override:
                     final_font = _map_to_standard_pdf_font(
                         best_span.get("font", ""), best_span.get("flags", 0)
                     )
@@ -602,8 +621,15 @@ def replace_text_batch(
                     origin_y = origin[1]
                 else:
                     origin_y = r.y1 - (r.height * 0.15)
+                line_key = (
+                    best_span["_line_key"]
+                    if best_span and "_line_key" in best_span
+                    else ("baseline", round(origin_y, 1))
+                )
 
-                final_font, measured_font = _writing_font(page, replacement, final_font)
+                if not (best_span and rule_preserve_style):
+                    final_font, measured_font = _writing_font(page, replacement, final_font)
+                fonts.metrics[final_font] = measured_font
                 w_orig = r.width
                 w_new = (
                     measured_font.text_length(replacement, fontsize=final_fs)
@@ -613,22 +639,27 @@ def replace_text_batch(
 
                 flow_lines = []
                 if r.x0 + w_new > max_allowed_x and replacement:
-                    if any(
-                        fitz.Rect(word[:4]).y0 < r.y1
-                        and fitz.Rect(word[:4]).y1 > r.y0
-                        and not r.intersects(fitz.Rect(word[:4]))
-                        for word in page_words
-                    ):
-                        raise PdfEditError(
-                            "This inline expansion needs paragraph reconstruction. Select the complete line or convert to Word."
+                    same_line_has_other_words = any(
+                        not r.intersects(fitz.Rect(word[:4]))
+                        and (
+                            (word_span := _find_matching_span(fitz.Rect(word[:4]), spans))
+                            is not None
                         )
-                    flow_lines = _wrapped_lines(
-                        replacement, measured_font, final_fs, max_allowed_x - r.x0
+                        and word_span.get("_line_key") == line_key
+                        for word in page_words
                     )
-                    _expand_text_space(
-                        page, r.y1, (len(flow_lines) - 1) * final_fs * 1.35, r.x0, max_allowed_x
-                    )
-                    w_new = r.width
+                    if not same_line_has_other_words:
+                        flow_lines = _wrapped_lines(
+                            replacement, measured_font, final_fs, max_allowed_x - r.x0
+                        )
+                        _expand_text_space(
+                            page,
+                            r.y1,
+                            (len(flow_lines) - 1) * final_fs * 1.35,
+                            r.x0,
+                            max_allowed_x,
+                        )
+                        w_new = r.width
 
                 delta = max(0.0, w_new - w_orig)
                 fill_col = (
@@ -645,6 +676,7 @@ def replace_text_batch(
                         "fs": final_fs,
                         "color": final_color,
                         "origin_y": origin_y,
+                        "line_key": line_key,
                         "fill": fill_col,
                         "w_new": w_new,
                         "flow_lines": flow_lines,
@@ -653,7 +685,15 @@ def replace_text_batch(
 
             redactions: list[tuple[fitz.Rect, Optional[tuple[float, float, float]]]] = []
             insertions: list[
-                tuple[fitz.Point, str, str, float, tuple[float, float, float], float]
+                tuple[
+                    fitz.Point,
+                    str,
+                    str,
+                    float,
+                    tuple[float, float, float],
+                    float,
+                    object,
+                ]
             ] = []
 
             # 2. Schedule redaction and replacement for each target
@@ -663,14 +703,7 @@ def replace_text_batch(
                 shift = sum(
                     prev["delta"]
                     for prev in match_data
-                    if (
-                        (
-                            min(prev["rect"].y1, r.y1) - max(prev["rect"].y0, r.y0)
-                            > 0.4 * min(prev["rect"].height, max(1.0, r.height))
-                        )
-                        or abs(prev["rect"].y0 - r.y0) < 8.0
-                    )
-                    and prev["rect"].x1 <= r.x0 + 2.0
+                    if (prev["line_key"] == m["line_key"]) and prev["rect"].x1 <= r.x0 + 2.0
                 )
                 redactions.append((r, m["fill"]))
                 total_replaced += 1
@@ -679,7 +712,15 @@ def replace_text_batch(
                 if replacement:
                     insert_pt = fitz.Point(r.x0 + shift, m["origin_y"])
                     insertions.append(
-                        (insert_pt, replacement, m["font"], m["fs"], m["color"], m["w_new"])
+                        (
+                            insert_pt,
+                            replacement,
+                            m["font"],
+                            m["fs"],
+                            m["color"],
+                            m["w_new"],
+                            m["line_key"],
+                        )
                     )
 
             # 3. Schedule shift for non-matching subsequent words on the same line
@@ -688,28 +729,30 @@ def replace_text_batch(
                 if any(m["rect"].intersects(w_rect) for m in match_data):
                     continue
 
+                w_s = _find_matching_span(w_rect, spans) if spans else None
+                w_origin_y = w_s.get("origin", [0, w[3] - 2.0])[1] if w_s else (w[3] - 2.0)
+                w_line_key = (
+                    w_s["_line_key"]
+                    if w_s and "_line_key" in w_s
+                    else ("baseline", round(w_origin_y, 1))
+                )
+
                 shift = sum(
                     prev["delta"]
                     for prev in match_data
-                    if (
-                        (
-                            min(prev["rect"].y1, w[3]) - max(prev["rect"].y0, w[1])
-                            > 0.4 * min(prev["rect"].height, max(1.0, w[3] - w[1]))
+                    if (prev["line_key"] == w_line_key) and prev["rect"].x1 <= w[0] + 2.0
+                )
+                if shift > 0.5:
+                    if w_s and rule_preserve_style:
+                        w_font, w_measured_font = _preserved_font(fonts, w_s, w[4])
+                    else:
+                        preferred = (
+                            _map_to_standard_pdf_font(w_s.get("font", ""), w_s.get("flags", 0))
+                            if w_s
+                            else "helv"
                         )
-                        or abs(prev["rect"].y0 - w[1]) < 8.0
-                    )
-                    and prev["rect"].x1 <= w[0] + 2.0
-                )
-                same_line = any(
-                    abs(m["origin_y"] - (w[3] - 2)) < max(8, m["fs"]) for m in match_data
-                )
-                if shift > 0.5 or same_line:
-                    w_s = _find_matching_span(w_rect, spans) if spans else None
-                    w_font = (
-                        _map_to_standard_pdf_font(w_s.get("font", ""), w_s.get("flags", 0))
-                        if w_s
-                        else "helv"
-                    )
+                        w_font, w_measured_font = _writing_font(page, w[4], preferred)
+                    fonts.metrics[w_font] = w_measured_font
                     w_fs = float(w_s.get("size", 12.0)) if w_s else 12.0
                     w_c_int = w_s.get("color", 0) if w_s else 0
                     w_color = (
@@ -717,7 +760,6 @@ def replace_text_batch(
                         round(((w_c_int >> 8) & 255) / 255.0, 4),
                         round((w_c_int & 255) / 255.0, 4),
                     )
-                    w_origin_y = w_s.get("origin", [0, w[3] - 2.0])[1] if w_s else (w[3] - 2.0)
                     w_fill = (
                         (
                             fill_bg_color
@@ -730,12 +772,24 @@ def replace_text_batch(
 
                     redactions.append((w_rect, w_fill))
                     insert_pt = fitz.Point(w[0] + shift, w_origin_y)
-                    insertions.append((insert_pt, w[4], w_font, w_fs, w_color, w_rect.width))
+                    insertions.append(
+                        (
+                            insert_pt,
+                            w[4],
+                            w_font,
+                            w_fs,
+                            w_color,
+                            w_rect.width,
+                            w_line_key,
+                        )
+                    )
 
             # Apply redactions once to cleanly erase original glyphs
             for r, fill_col in redactions:
                 page.add_redact_annot(r, fill=fill_col)
             page.apply_redactions()
+            for font_name, font in fonts.metrics.items():
+                page.insert_font(fontname=font_name, fontbuffer=font.buffer)
 
             for m in match_data:
                 for line_no, line_text in enumerate(m["flow_lines"]):
@@ -750,29 +804,54 @@ def replace_text_batch(
             # Sort insertions in natural reading order (top-to-bottom, left-to-right)
             insertions.sort(key=lambda item: (round(item[0].y, 1), item[0].x))
 
-            lines = []
-            for item in insertions:
-                if lines and abs(lines[-1][0].y - item[0].y) < 1 and lines[-1][2:5] == item[2:5]:
-                    previous = lines[-1]
-                    gap = item[0].x - (previous[0].x + previous[5])
-                    join = " " if gap > 0.5 else ""
-                    text = previous[1] + join + item[1]
-                    font = (
-                        fitz.Font(previous[2])
-                        if not previous[2].startswith("VellaUnicode")
-                        else measured_font
-                    )
-                    width = font.text_length(text, fontsize=previous[3])
-                    lines[-1] = (*previous[:1], text, *previous[2:5], width)
-                else:
-                    lines.append(item)
-            for pt, text_to_insert, f_font, f_size, f_col, w_len in lines:
-                if pt.x + w_len > max_allowed_x + 1:
+            # Keep each extracted PDF line inside the right margin. Horizontal morphing
+            # preserves font family, vertical font size, color, and baseline.
+            fit_plan: dict[int, tuple[fitz.Point, fitz.Matrix]] = {}
+            grouped_insertions: dict[object, list[tuple[int, tuple]]] = {}
+            for insertion_index, item in enumerate(insertions):
+                grouped_insertions.setdefault(item[6], []).append((insertion_index, item))
+
+            for line_items in grouped_insertions.values():
+                anchor_x = min(item[0].x for _, item in line_items)
+                right_x = max(item[0].x + item[5] for _, item in line_items)
+                if right_x <= max_allowed_x + 1:
+                    continue
+
+                used_width = right_x - anchor_x
+                available_width = max_allowed_x - anchor_x
+                horizontal_scale = available_width / used_width if used_width > 0 else 1.0
+                # Permit normal measurement rounding at the documented 70% limit.
+                if horizontal_scale < 0.695:
                     raise PdfEditError(
-                        "The replacement overlaps the right margin. Use a complete-line replacement or convert to Word."
+                        "The replacement cannot fit without excessive text compression. "
+                        "Use a complete-line replacement or convert to Word."
                     )
-                page.insert_text(pt, text_to_insert, fontname=f_font, fontsize=f_size, color=f_col)
-            _restore_simple_reading_order(page)
+
+                fixed_point = fitz.Point(anchor_x, line_items[0][1][0].y)
+                morph = (fixed_point, fitz.Matrix(horizontal_scale, 1.0))
+                for insertion_index, _ in line_items:
+                    fit_plan[insertion_index] = morph
+                collision_warnings.append(
+                    f"Page {idx}: condensed an expanded line to "
+                    f"{horizontal_scale:.0%} width to preserve the right margin."
+                )
+
+            for insertion_index, insertion in enumerate(insertions):
+                pt, text_to_insert, f_font, f_size, f_col, _w_len, _line_key = insertion
+                page.insert_text(
+                    pt,
+                    text_to_insert,
+                    fontname=f_font,
+                    fontsize=f_size,
+                    color=f_col,
+                    morph=fit_plan.get(insertion_index),
+                )
+            for warning in fonts.warnings:
+                page_warning = f"Page {idx}: {warning}"
+                if page_warning not in collision_warnings:
+                    collision_warnings.append(page_warning)
+            if not fit_plan:
+                _restore_simple_reading_order(page)
 
             if is_single:
                 break
@@ -795,6 +874,7 @@ def replace_text(
     rect: Optional[list[float]] = None,
     page_num: Optional[int] = None,
     preserve_style: bool = True,
+    allow_metric_fallback: bool = False,
     override_color: bool = False,
     override_size: bool = False,
     cover_box: bool = False,
@@ -821,6 +901,7 @@ def replace_text(
                 "rect": rect,
                 "page_num": page_num,
                 "preserve_style": preserve_style,
+                "allow_metric_fallback": allow_metric_fallback,
                 "override_color": override_color,
                 "override_size": override_size,
                 "cover_box": cover_box,
@@ -830,6 +911,7 @@ def replace_text(
         fill_bg_color=fill_bg_color,
         pages=pages,
         preserve_style=preserve_style,
+        allow_metric_fallback=allow_metric_fallback,
         cover_box=cover_box,
         match_case=match_case,
     )
@@ -859,27 +941,22 @@ def insert_text_block(
         lines = _wrapped_lines(text, font, font_size, page.rect.width - 36 - x)
         index, baseline = page_num - 1, max(font_size, y)
         for line in lines:
-            while True:
+            page = doc[index]
+            if baseline + font_size * 0.3 > page.rect.height - 36:
+                index += 1
+                if index == len(doc):
+                    doc.new_page(width=page.rect.width, height=page.rect.height)
                 page = doc[index]
-                box = fitz.Rect(
-                    x, baseline - font_size * 1.1, page.rect.width - 36, baseline + font_size * 0.3
-                )
-                obstacles = [
-                    fitz.Rect(b[:4])
-                    for b in page.get_text("blocks")
-                    if fitz.Rect(b[:4]).intersects(box)
-                ]
-                if box.y1 <= page.rect.height - 36 and not obstacles:
-                    break
-                if obstacles:
-                    baseline = max(b.y1 for b in obstacles) + font_size * 1.2
-                if baseline + font_size * 0.3 > page.rect.height - 36:
-                    index += 1
-                    if index == len(doc):
-                        doc.new_page(width=page.rect.width, height=page.rect.height)
-                    baseline = 54
-            font_name, _ = _writing_font(page, line)
+                baseline = 54
+            font_name, line_font = _writing_font(page, line)
             if bg_fill_color is not None:
+                text_width = line_font.text_length(line, fontsize=font_size)
+                box = fitz.Rect(
+                    max(0, x - 2),
+                    max(0, baseline - font_size * 1.1 - 2),
+                    min(page.rect.width, x + text_width + 2),
+                    min(page.rect.height, baseline + font_size * 0.3 + 2),
+                )
                 page.draw_rect(box, color=bg_fill_color, fill=bg_fill_color)
             page.insert_text(
                 (x, baseline), line, fontname=font_name, fontsize=font_size, color=color

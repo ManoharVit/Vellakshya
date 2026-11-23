@@ -1,4 +1,4 @@
-# Vellakshya: Enterprise Document Workstation & PDF Intelligence System (v2.0)
+# Vellakshya: Enterprise Document Workstation & PDF Analysis System (v2.0)
 
 [![CI/CD Pipeline](https://github.com/ManoharVit/Vellakshya/actions/workflows/ci-full.yml/badge.svg)](https://github.com/ManoharVit/Vellakshya/actions/workflows/ci-full.yml)
 [![Google Cloud Run](https://img.shields.io/badge/GCP_Cloud_Run-Deployed-4285F4?style=flat&logo=googlecloud&logoColor=white)](https://vellakshya-xb7gehmo6q-uc.a.run.app)
@@ -7,7 +7,14 @@
 [![Python Version](https://img.shields.io/badge/Python-3.12-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-> **Executive Overview:** Vellakshya is an enterprise-grade, privacy-first PDF workstation and document intelligence platform. It couples sub-millisecond local canvas manipulation and client-side offline text editing with coordinate-grounded hybrid RAG, destructive multi-pass PII sanitization, and cryptographic audit manifests.
+> **Executive Overview:** Vellakshya is an enterprise-grade, privacy-first PDF workstation. It combines local canvas manipulation and client-side offline text editing with deterministic PDF analysis, extractive summaries, cited evidence search, destructive multi-pass PII sanitization, and cryptographic audit manifests.
+
+### No-AI runtime guarantee
+
+- Document summarization and Q&A use deterministic extraction, lexical ranking, local hash vectors, and source-backed sentence selection.
+- Uploaded document content is not sent to OpenAI, Gemini, Ollama, or another model provider.
+- Requests that set `allow_external_ai=true` are rejected at the API boundary.
+- PDF Analysis abstains when the document does not contain clear supporting evidence.
 
 ---
 
@@ -59,16 +66,16 @@ flowchart TD
         OCR_ENG["Tesseract / Surya OCR Engine"]
     end
 
-    subgraph Intelligence_Subsystem["Document Intelligence & AI Layer"]
-        RAG["Hybrid RAG Pipeline (RRF k=60)"]
+    subgraph Intelligence_Subsystem["Deterministic Document Analysis Layer"]
+        RAG["Lexical Evidence Search & Page Citations"]
         ANALYTICS["Statistical Document Analytics & Readability Engine"]
-        SUMMARIZER["Smart Multi-Level Summarizer"]
+        SUMMARIZER["Extractive Evidence Summary"]
         TRANSLATE["Bilingual Translation Engine & Domain Glossaries"]
         PII["Statutory Presidio & Regex Sanitizer"]
     end
 
     subgraph Storage_Tier["Data & Cache Persistence Tier"]
-        PG["PostgreSQL 16 + pgvector (HNSW Indexing)"]
+        PG["PostgreSQL 16 Document Metadata & Evidence Index"]
         REDIS["Redis / Valkey Session Cache"]
     end
 
@@ -91,8 +98,8 @@ flowchart TD
 ```
 
 ### Core Architecture Decisions
-1. **Server-Side Coordinate Citations ([ADR 0003](docs/adr/0003-citations-by-chunk-id.md)):** Language models are strictly barred from computing or outputting raw spatial coordinates. LLMs emit chunk identifiers; the server maps identifiers to pre-indexed, physical PDF page coordinates, eliminating spatial hallucination.
-2. **Hybrid Search with Reciprocal Rank Fusion ([ADR 0001](docs/adr/0001-hybrid-search-over-pure-vector.md)):** Interleaves dense vector similarity (`pgvector` with HNSW) and lexical full-text matching (`tsvector` via GIN) using reciprocal rank fusion ($$k=60$$):
+1. **Server-Side Coordinate Citations ([ADR 0003](docs/adr/0003-citations-by-chunk-id.md)):** Citations are resolved from verified PDF text spans and physical page coordinates. Generated or unverified coordinates are never accepted.
+2. **Deterministic Evidence Ranking:** Combines BM25-style lexical scoring with local deterministic hash-vector similarity using reciprocal rank fusion ($$k=60$$):
    $$RRF(d) = \sum_{m \in M} \frac{1}{60 + \text{rank}_m(d)}$$
 3. **Local-First Statutory PII Scrubbing ([ADR 0004](docs/adr/0004-local-first-pii-detection.md)):** Preserves air-gapped security for sensitive identifiers. Scans for Indian statutory IDs (`IN_PAN`, `IN_AADHAAR`, `IN_PASSPORT`, `IN_VOTER`, `IN_VEHICLE_REGISTRATION`) and international identifiers (`EMAIL`, `PHONE`, `SSN`, `CREDIT_CARD`) entirely in local memory before any external transmission.
 4. **Isolated Process Pool for Native Operations ([ADR 0006](docs/adr/0006-pdf-work-in-process-pool.md)):** Executes compute-heavy PyMuPDF operations inside an isolated worker pool, keeping the async event loop free of blocking C-extension calls.
@@ -117,9 +124,9 @@ flowchart TD
 
 ### D. Document Intelligence & Analysis
 * **Statistical Document Analytics:** Computes comprehensive document metrics, including reading time, word count, character density, and readability grades (Flesch-Kincaid Grade Level, Flesch Reading Ease, Gunning Fog Index), accompanied by n-gram frequency distributions.
-* **Smart Multi-Level Summarizer:** Produces executive summaries, exhaustive deep-dives, bulleted action items, or structured risk reports with customizable tone and length constraints.
+* **Extractive Evidence Summary:** Produces bounded summaries and evidence reports from sentences found directly in the active PDF, with page citations and readable coverage warnings.
 * **Bilingual Translation Engine:** Side-by-side bilingual split-view canvas with synchronous scrolling (`Sync Scroll`), domain glossaries (Legal, Financial, Technical, Medical), translation memory caching, and multi-format document ingestion (Markdown `.md`, Word `.docx`, CSV, plain text).
-* **AI Chat Sidecar:** Conversational hybrid RAG with page-level citations, interactive bounding box highlights, prompt recommendation chips, and streaming server-sent events (SSE).
+* **PDF Analysis Sidecar:** Deterministic document Q&A with page-level citations, interactive bounding-box highlights, prompt recommendation chips, and explicit abstention when evidence is unclear.
 
 ### E. Protection, Redaction & Cryptography
 * **Destructive 4-Tier Redaction:** Completely purges underlying text tokens, vector paths, raster pixel data, and structural object streams.
@@ -169,6 +176,8 @@ Vellakshya incorporates an automated evaluation harness ([tests/evals/test_deter
 ---
 
 ## 5. Architectural Decision Records (ADRs)
+
+The ADR directory preserves historical design decisions. The current product policy disables model inference and external document-processing providers; where an older ADR discusses model or vector-provider options, the no-AI runtime guarantee above takes precedence.
 
 Detailed trade-offs and rationale are maintained in [`docs/adr/`](docs/adr/):
 
@@ -227,6 +236,12 @@ pip install -r requirements-dev.txt
 # 4. Start local development server
 PYTHONPATH=. uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
+
+### Offline PDF font resolution
+
+Style-preserving text replacement never downloads fonts at request time. It searches, in order: administrator-provided `.ttf`/`.otf` directories from `PDF_FONT_DIRS`, the bundled DejaVu 2.37, Liberation 2.1.5, Carlito 20220224, and Caladea 20200211 families, and platform font directories. Exact PostScript/full-face matches are required by default and glyph coverage is verified before a PDF is changed. The UI exposes a separate, off-by-default option for the approved metric-compatible mappings Arial→Liberation Sans, Times New Roman→Liberation Serif, Courier New→Liberation Mono, Calibri→Carlito, and Cambria→Caladea; substitutions are returned as warnings. Malformed, ambiguous, and oversized fonts are rejected.
+
+The bundled font binaries and their license records are under `app/assets/pdf-fonts/`. The production container also installs DejaVu, Liberation, Carlito, Caladea, Noto, Open Sans, and Roboto packages for broader offline coverage.
 
 ---
 

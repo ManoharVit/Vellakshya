@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import config
+from app.core.pdf_upload import check_pdf_upload
 from app.models.db import (
     Document,
     DocumentOperation,
@@ -247,6 +248,7 @@ async def create_document_direct(
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
 
+    check_pdf_upload(pdf_bytes)
     _ensure_user_exists(db, actor_id)
     safe_filename = Path(file.filename or "Document.pdf").name
     clean_stem = Path(safe_filename).stem.replace("..", "").replace("/", "").replace("\\", "")

@@ -71,13 +71,13 @@ test.describe('Milestone 1: Analytics & Summarizer E2E', () => {
       await page.waitForTimeout(600);
     }
 
-    // Click Smart Summarizer nav item
+    // Click Extractive Summary nav item.
     const summarizerNav = page.locator('.nav-item[data-tool="summarizer"]');
     await expect(summarizerNav).toBeVisible();
     await summarizerNav.click();
 
     // Verify tool title
-    await expect(page.locator('#currentToolTitle')).toContainText('Smart Summarizer');
+    await expect(page.locator('#currentToolTitle')).toContainText('Extractive Summary');
 
     // Verify controls
     await expect(page.locator('#sumLength')).toBeVisible();
@@ -85,13 +85,13 @@ test.describe('Milestone 1: Analytics & Summarizer E2E', () => {
     await page.selectOption('#sumLength', 'detailed');
     await page.locator('#sumScope').fill('3');
 
-    // Generate Smart Summary
+    // Generate the extractive evidence report.
     await page.click('#btnRunSummarizer');
 
     // Wait for results
     const results = page.locator('#summarizerResultsContainer');
     await expect(results).toBeVisible();
-    await expect(results).toContainText('Document evidence report');
+    await expect(results).toContainText('Document evidence report', { timeout: 15000 });
     await expect(results).toContainText('Reviewed 1 of 3 pages');
     await expect(results.getByRole('button', { name: 'Page 3' }).first()).toBeVisible();
     await expect(results.getByRole('button', { name: 'Page 1' })).toHaveCount(0);

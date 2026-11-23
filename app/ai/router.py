@@ -1,8 +1,4 @@
-"""
-FastAPI Router for Vellakshya AI Features.
-Provides endpoints for document ingestion, hybrid RAG chat with server-side citations,
-and local-first PII redaction workflows.
-"""
+"""Deterministic document analysis, evidence search, and PII workflows."""
 
 from __future__ import annotations
 
@@ -68,11 +64,12 @@ from app.ai.translation import (
     execute_document_translation,
 )
 from app.core.config import MAX_UPLOAD_SIZE_BYTES
+from app.core.pdf_upload import check_pdf_upload
 from app.models.db import get_db
 from app.services import auth
 from app.services.multi_format import process_multi_format_document
 
-router = APIRouter(prefix="/api/ai", tags=["AI & Document Intelligence"])
+router = APIRouter(prefix="/api/ai", tags=["Document Analysis"])
 
 # In-memory document buffer with retention TTL (F12)
 TRANSIENT_AI_TTL_SECONDS = 3600  # 1 hour retention TTL
@@ -139,6 +136,7 @@ async def _run_grounded(
         data = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
         if len(data) > MAX_UPLOAD_SIZE_BYTES:
             raise HTTPException(status_code=413, detail="The PDF exceeds the 30 MiB upload limit.")
+        check_pdf_upload(data)
         try:
             return await to_process.run_sync(operation, data, *args, cancellable=True)
         except GroundedInputError as error:
@@ -165,11 +163,11 @@ async def report_uploaded_pdf(
     return await _run_grounded(report_pdf, file, page_range, depth)
 
 
-@router.post("/ingest", summary="Ingest PDF for RAG Chat")
+@router.post("/ingest", summary="Ingest PDF for PDF Analysis")
 async def ingest_document_for_rag(
     file: UploadFile = File(...),
     allow_external_ai: bool = Query(
-        False, description="Local-first privacy gate. When False, embeddings stay in-process (F13)."
+        False, description="AI and external document processing are disabled."
     ),
     authorization: Optional[str] = Header(None),
     x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
@@ -182,12 +180,16 @@ async def ingest_document_for_rag(
     actor = _resolve_ai_actor(authorization, x_user_id, token)
     owner_id = actor or "demo_user"
 
+    if allow_external_ai:
+        raise HTTPException(422, "AI and external document processing are disabled.")
+
     pdf_bytes = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
     if len(pdf_bytes) > MAX_UPLOAD_SIZE_BYTES:
         raise HTTPException(413, "The PDF exceeds the 30 MiB upload limit.")
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
+    check_pdf_upload(pdf_bytes)
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
     scope = actor or "demo_user"
     doc_id = "doc_" + hashlib.sha256(f"{scope}:{sha256}".encode()).hexdigest()[:32]
@@ -198,11 +200,9 @@ async def ingest_document_for_rag(
     if not chunks:
         raise HTTPException(status_code=400, detail="No readable text found in document.")
 
-    # Compute embeddings respecting allow_external_ai privacy gate (F13)
+    # Compute deterministic in-process vectors.
     results = [
-        get_embedding_with_metadata(
-            c.content, allow_external=allow_external_ai, allow_silent_fallback=True
-        )
+        get_embedding_with_metadata(c.content, allow_external=False, allow_silent_fallback=False)
         for c in chunks
     ]
     spaces = {(r.model_name, r.dimension) for r in results}
@@ -222,7 +222,7 @@ async def ingest_document_for_rag(
         embedding_dim=dimension,
         chunks=chunks,
         embeddings=embeddings,
-        allow_external_ai=allow_external_ai,
+        allow_external_ai=False,
     )
 
     purge_expired_transient_ai_data()
@@ -239,7 +239,7 @@ async def ingest_document_for_rag(
     }
 
 
-@router.post("/chat", summary="Query PDF with Hybrid RAG & Server Citations")
+@router.post("/chat", summary="Query PDF with Deterministic Evidence & Server Citations")
 async def query_rag_endpoint(
     req: RAGQueryRequest,
     request: Request,
@@ -270,8 +270,6 @@ async def query_rag_endpoint(
                 detail="Access denied: You do not own this document in the AI index.",
             )
 
-    effective_allow_external = bool(ai_doc.allow_external_ai and req.allow_external_ai)
-
     if req.stream:
         return StreamingResponse(
             stream_answer_with_citations(
@@ -281,7 +279,7 @@ async def query_rag_endpoint(
                 top_k=req.top_k,
                 history=req.messages,
                 owner_id=str(ai_doc.owner_id),
-                allow_external=effective_allow_external,
+                allow_external=False,
             ),
             media_type="text/event-stream",
             headers={
@@ -298,11 +296,11 @@ async def query_rag_endpoint(
         top_k=req.top_k,
         history=req.messages,
         owner_id=str(ai_doc.owner_id),
-        allow_external=effective_allow_external,
+        allow_external=False,
     )
 
 
-@router.post("/chat/stream", summary="Streaming Hybrid RAG with Real-Time SSE and Page Citations")
+@router.post("/chat/stream", summary="Stream PDF Evidence with Page Citations")
 async def query_rag_stream_endpoint(
     req: RAGQueryRequest,
     request: Request,
@@ -332,7 +330,6 @@ async def query_rag_stream_endpoint(
                 detail="Access denied: You do not own this document in the AI index.",
             )
 
-    effective_allow_external = bool(ai_doc.allow_external_ai and req.allow_external_ai)
     return StreamingResponse(
         stream_answer_with_citations(
             db=db,
@@ -341,7 +338,7 @@ async def query_rag_stream_endpoint(
             top_k=req.top_k,
             history=req.messages,
             owner_id=str(ai_doc.owner_id),
-            allow_external=effective_allow_external,
+            allow_external=False,
         ),
         media_type="text/event-stream",
         headers={
@@ -393,6 +390,7 @@ async def scan_pii_endpoint(
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
+    check_pdf_upload(pdf_bytes)
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
     doc_id = f"doc_{sha256[:16]}"
     purge_expired_transient_ai_data()
@@ -489,6 +487,7 @@ async def compute_analytics_file_endpoint(
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
+    check_pdf_upload(pdf_bytes)
     sha256 = hashlib.sha256(pdf_bytes).hexdigest()
     doc_id = f"doc_{sha256[:16]}"
     purge_expired_transient_ai_data()
@@ -595,10 +594,14 @@ async def summarize_file_endpoint(
     allow_external_ai: bool = Form(False),
 ) -> SummarizeResponse:
     """Uploads a PDF directly and generates a multi-tier summary with structured insights."""
+    if allow_external_ai:
+        raise HTTPException(422, "AI and external document processing are disabled.")
+
     pdf_bytes = await file.read()
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
+    check_pdf_upload(pdf_bytes)
     try:
         from app.ai.grounded import _open_pdf, _page_numbers
 
@@ -632,7 +635,7 @@ async def summarize_file_endpoint(
 async def ingest_multi_format_endpoint(
     file: UploadFile = File(...),
     allow_external_ai: bool = Query(
-        False, description="Local-first privacy gate (F13). When False, zero network egress."
+        False, description="AI and external document processing are disabled."
     ),
     authorization: Optional[str] = Header(None),
     x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
@@ -643,10 +646,15 @@ async def ingest_multi_format_endpoint(
     actor = _resolve_ai_actor(authorization, x_user_id, token)
     owner_id = actor or "demo_user"
 
+    if allow_external_ai:
+        raise HTTPException(422, "AI and external document processing are disabled.")
+
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
+    if b"%PDF-" in file_bytes[:1024] or (file.filename or "").lower().endswith(".pdf"):
+        check_pdf_upload(file_bytes)
     filename = file.filename or "uploaded_document"
     return process_multi_format_document(
         file_bytes=file_bytes,
@@ -736,10 +744,15 @@ async def translate_file_endpoint(
 
     import fitz
 
+    if allow_external_ai:
+        raise HTTPException(422, "AI and external document processing are disabled.")
+
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Empty uploaded file.")
 
+    if b"%PDF-" in file_bytes[:1024] or (file.filename or "").lower().endswith(".pdf"):
+        check_pdf_upload(file_bytes)
     sha256 = hashlib.sha256(file_bytes).hexdigest()
     doc_id = f"doc_{sha256[:16]}"
     purge_expired_transient_ai_data()

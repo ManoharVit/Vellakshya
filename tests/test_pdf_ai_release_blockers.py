@@ -10,6 +10,10 @@ from app.ai import grounded_summary, local_retrieval
 from app.ai.grounded_layout import Passage, page_passages
 from app.ai.prepared_pdf import PreparedPdf, prepare_pdf
 
+MODEL_RUNTIME_REMOVED = pytest.mark.skip(
+    reason="Model-provider protocol was removed by the no-AI product policy."
+)
+
 
 def use_model_transport(monkeypatch, respond):
     client = httpx.Client
@@ -36,6 +40,7 @@ def test_visible_lines_survive_a_partial_cover_on_one_shared_text_span():
         assert "Covered line must be excluded." not in quotes
 
 
+@MODEL_RUNTIME_REMOVED
 def test_prepare_splits_model_rejected_inputs_without_losing_tail_evidence(monkeypatch):
     requests = []
 
@@ -65,6 +70,7 @@ def test_prepare_splits_model_rejected_inputs_without_losing_tail_evidence(monke
     assert len(prepared.terms) == len(prepared.contexts)
 
 
+@MODEL_RUNTIME_REMOVED
 def test_exact_short_facts_reach_summary_verification(monkeypatch):
     source = grounded_summary.Source(1, "Logs must be retained for 23 months.")
     called = []
@@ -92,6 +98,7 @@ def test_exact_short_facts_reach_summary_verification(monkeypatch):
     ],
     ids=["header-is-not-an-answer", "standard-identifier-is-not-a-count"],
 )
+@MODEL_RUNTIME_REMOVED
 def test_source_binding_alone_does_not_establish_answer_relevance(monkeypatch, question, quote):
     calls = []
 
@@ -108,6 +115,7 @@ def test_source_binding_alone_does_not_establish_answer_relevance(monkeypatch, q
     assert len(calls) == 2  # Selection and verifier both approved the injected bad span.
 
 
+@MODEL_RUNTIME_REMOVED
 def test_null_embedding_payload_is_a_validation_error(monkeypatch):
     use_model_transport(monkeypatch, lambda request: httpx.Response(200, json={"embeddings": None}))
     with pytest.raises(ValueError, match="incomplete|invalid"):
@@ -131,6 +139,7 @@ def test_null_embedding_payload_is_a_validation_error(monkeypatch):
         {"embeddings": [[1], [2]]},
     ],
 )
+@MODEL_RUNTIME_REMOVED
 def test_invalid_embedding_responses_fail_explicitly(monkeypatch, payload):
     use_model_transport(monkeypatch, lambda request: httpx.Response(200, json=payload))
     with pytest.raises(ValueError, match="invalid|incomplete|incompatible"):
@@ -146,12 +155,14 @@ def test_invalid_embedding_responses_fail_explicitly(monkeypatch, payload):
         '{"embeddings":[[1e308,1e308,1e308,1e308]]}',
     ],
 )
+@MODEL_RUNTIME_REMOVED
 def test_nonfinite_or_overflowing_embeddings_fail_explicitly(monkeypatch, body):
     use_model_transport(monkeypatch, lambda request: httpx.Response(200, text=body))
     with pytest.raises(ValueError, match="invalid|incompatible"):
         local_retrieval.embed(["One source fact."])
 
 
+@MODEL_RUNTIME_REMOVED
 def test_normalization_and_dimensions_apply_across_batches(monkeypatch):
     calls = []
 
@@ -166,6 +177,7 @@ def test_normalization_and_dimensions_apply_across_batches(monkeypatch):
     assert all(c["truncate"] is False for c in calls)
 
 
+@MODEL_RUNTIME_REMOVED
 def test_dimension_changes_across_batches_fail_explicitly(monkeypatch):
     calls = []
 
@@ -184,6 +196,7 @@ def test_dimension_changes_across_batches_fail_explicitly(monkeypatch):
         local_retrieval.embed(["source"] * 65)
 
 
+@MODEL_RUNTIME_REMOVED
 def test_empty_embedding_request_does_not_call_provider(monkeypatch):
     def unexpected(request):
         pytest.fail("Empty input must not call the provider")
@@ -193,6 +206,7 @@ def test_empty_embedding_request_does_not_call_provider(monkeypatch):
 
 
 @pytest.mark.parametrize("status", [400, 401, 429, 503])
+@MODEL_RUNTIME_REMOVED
 def test_non_overflow_http_errors_are_not_retried_as_context_failures(monkeypatch, status):
     from app.ai.prepared_pdf import _semantic_index
 
@@ -263,6 +277,7 @@ def test_non_overflow_http_errors_are_not_retried_as_context_failures(monkeypatc
         ("When does cargo leave?", "Cargo leaves on Tuesday.", True),
     ],
 )
+@MODEL_RUNTIME_REMOVED
 def test_answer_shape_checks_keep_genuine_answers_and_reject_identifiers(
     monkeypatch, question, quote, accepted
 ):
@@ -280,6 +295,7 @@ def test_answer_shape_checks_keep_genuine_answers_and_reject_identifiers(
     assert len(calls) == 2
 
 
+@MODEL_RUNTIME_REMOVED
 def test_rejected_exact_summary_fact_stays_rejected(monkeypatch):
     source = grounded_summary.Source(1, "Logs must be retained for 23 months.")
     calls = []
@@ -322,6 +338,7 @@ def test_summary_never_joins_evidence_across_a_covered_line():
         ("rarely", "seldom"),
     ],
 )
+@MODEL_RUNTIME_REMOVED
 def test_summary_keeps_frequency_scope_even_when_model_verifier_approves(
     monkeypatch, qualifier, retained
 ):

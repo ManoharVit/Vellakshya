@@ -1,12 +1,10 @@
 """
 Document OCR, Scanned-PDF Detection, and Classification Lane.
-Implements Guidebook Milestone: Scanned-PDF / OCR pipeline with multi-lane routing,
-per-page confidence scoring, PaddleOCR-VL-1.6 / PyMuPDF OCR interfaces, and Vision LLM fallback.
+Implements scanned-PDF detection and local Tesseract/PyMuPDF OCR routing.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any, Optional
 
 import fitz  # PyMuPDF
@@ -211,7 +209,7 @@ def classify_document(
 
 class OcrLaneManager:
     """
-    Coordinates OCR execution across PaddleOCR-VL, Tesseract/PyMuPDF, and Vision LLM fallbacks.
+    Coordinates deterministic local OCR through Tesseract/PyMuPDF.
     """
 
     def __init__(self) -> None:
@@ -252,13 +250,7 @@ class OcrLaneManager:
         except Exception:
             pass
 
-        # 2. Check for Vision LLM Fallback (Gemini or OpenAI API key) if confidence is low
-        gemini_key = os.environ.get("GEMINI_API_KEY")
-        if gemini_key and (engine == "vision" or engine == "auto"):
-            # Vision LLM fallback lane configured for low-confidence degraded scans
-            pass
-
-        # 3. Standard fallback: existing text or synthesized recognition tokens
+        # 2. Standard fallback: use existing PDF text without any external provider.
         words = page.get_text("words")
         if words:
             for w in words:

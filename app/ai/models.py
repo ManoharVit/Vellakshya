@@ -1,11 +1,8 @@
-"""
-Pydantic data schemas for Vellakshya AI & RAG system.
-Includes strict server-side validation models for citations, chunks, and PII entities.
-"""
+"""Validation schemas for deterministic document analysis and PDF evidence."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -62,7 +59,7 @@ class CitationSource(BaseModel):
 
 
 class LLMAnswerOutput(BaseModel):
-    """Schema returned by the LLM. The model never emits coordinates or bounding boxes."""
+    """Legacy-compatible evidence output; coordinates are always server-resolved."""
 
     answer: str
     used_chunk_ids: list[str] = Field(default_factory=list)
@@ -90,9 +87,9 @@ class RAGQueryRequest(BaseModel):
     document_id: str
     query: str
     top_k: int = Field(default=5, ge=1, le=20)
-    allow_external_ai: bool = Field(
+    allow_external_ai: Literal[False] = Field(
         default=False,
-        description="Local-first privacy gate for external AI (F13). When False, processing strictly stays offline.",
+        description="AI and external document processing are disabled.",
     )
     messages: list[ChatMessage] = Field(
         default_factory=list,
@@ -138,7 +135,7 @@ class PIIApplyRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Milestone 1: Document Analytics & Smart Summarizer Models
+# Milestone 1: Document Analytics & Extractive Summary Models
 # ---------------------------------------------------------------------------
 
 
@@ -208,9 +205,9 @@ class SummarizeRequest(BaseModel):
         default="paragraph",
         description="paragraph, bullet_points, table, structured_report",
     )
-    allow_external_ai: bool = Field(
+    allow_external_ai: Literal[False] = Field(
         default=False,
-        description="Local-first privacy gate. When False, strictly runs offline extractive summarization.",
+        description="AI summarization is disabled; summaries are deterministic and extractive.",
     )
 
 
@@ -261,9 +258,9 @@ class TranslationRequest(BaseModel):
     )
     scope: str = Field(default="selection", description="selection, full_document, current_page")
     page_number: Optional[int] = None
-    allow_external_ai: bool = Field(
+    allow_external_ai: Literal[False] = Field(
         default=False,
-        description="Local-first privacy gate (F13). When False, zero network egress; uses local glossary & translation memory.",
+        description="AI translation is disabled; translation uses local rules and glossaries.",
     )
     preserve_layout: bool = Field(
         default=True, description="Whether to preserve headings, tables, and markup structures"
@@ -281,7 +278,9 @@ class TranslationResponse(BaseModel):
     segments: list[TranslatedSegment] = Field(default_factory=list)
     total_segments: int = 0
     memory_cache_hits: int = 0
-    provider: str = Field(description="'local_deterministic' or 'external_cloud'")
+    provider: Literal["local_deterministic"] = Field(
+        description="Deterministic local translation provider."
+    )
     average_expansion_factor: float = 1.0
     overflow_risk: str = Field(default="low", description="'low', 'moderate', or 'high'")
     latency_ms: float = 0.0
@@ -300,4 +299,4 @@ class MultiFormatIngestResponse(BaseModel):
     text_preview: str
     pdf_url: str
     owner_id: str
-    allow_external_ai: bool
+    allow_external_ai: Literal[False]

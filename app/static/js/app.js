@@ -380,12 +380,12 @@ const toolsConfig = {
     render: renderAnalyticsTool,
   },
   "summarizer": {
-    title: "Smart Summarizer & Insights",
+    title: "Extractive Summary & Evidence",
     icon: getLucideSvg("sparkles", 18),
     render: renderSummarizerTool,
   },
   "ai-chat": {
-    title: "AI Document Assistant & Q&A",
+    title: "PDF Analysis & Q&A",
     icon: getLucideSvg("message-square", 18),
     render: renderAiChatTool,
   },
@@ -645,10 +645,24 @@ function setupCenterDropzone() {
   });
 }
 
+const MAX_PDF_UPLOAD_PAGES = 25;
+
+async function acceptsPdfUpload(file) {
+  try {
+    const pdf = await PDFLib.PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
+    const pages = pdf.getPageCount();
+    if (pages <= MAX_PDF_UPLOAD_PAGES) return true;
+    showNotification(`This PDF has ${pages} pages. Upload a PDF with at most ${MAX_PDF_UPLOAD_PAGES} pages.`, "error");
+  } catch {
+    showNotification("Cannot read the PDF page count.", "error");
+  }
+  return false;
+}
+
 async function handleIncomingDropFile(file) {
   const name = file.name.toLowerCase();
   if (name.endsWith(".pdf") || file.type.includes("pdf")) {
-    setActivePdf(file);
+    if (await acceptsPdfUpload(file)) setActivePdf(file);
     return;
   }
   const multiFormatExts = [".docx", ".xlsx", ".csv", ".tsv", ".md", ".txt", ".json", ".xml", ".yaml"];
@@ -1115,7 +1129,7 @@ function buildDropZone(accept = ".pdf", multiple = false, onFileSelected) {
       </svg>
     </div>
     <div class="drop-zone-text"><strong>Choose Source PDF</strong></div>
-    <div class="drop-zone-hint">Click to browse or drop in center preview</div>
+    <div class="drop-zone-hint">Click to browse or drop in center preview. PDFs up to 25 pages.</div>
   `;
 
   dropZone.addEventListener("keydown", (e) => {
@@ -1149,16 +1163,23 @@ function buildDropZone(accept = ".pdf", multiple = false, onFileSelected) {
   };
 
   dropZone.addEventListener("click", () => input.click());
-  input.addEventListener("change", (e) => {
-    clearErrorSummary(toolConfigPanel);
-    if (multiple) {
-      onFileSelected(Array.from(e.target.files));
-    } else if (e.target.files[0]) {
-      const file = e.target.files[0];
-      renderActiveCard(file);
-      onFileSelected(file);
+  let selectionVersion = 0;
+  async function selectFiles(fileList) {
+    const version = ++selectionVersion;
+    const files = Array.from(fileList);
+    if (!files.length) return;
+    const selected = multiple ? files : files.slice(0, 1);
+    for (const file of selected) {
+      if (accept === ".pdf" || file.name.toLowerCase().endsWith(".pdf") || file.type === "application/pdf") {
+        if (!(await acceptsPdfUpload(file))) return;
+      }
     }
-  });
+    if (version !== selectionVersion) return;
+    clearErrorSummary(toolConfigPanel);
+    if (!multiple) renderActiveCard(selected[0]);
+    onFileSelected(multiple ? selected : selected[0]);
+  }
+  input.addEventListener("change", () => { selectFiles(input.files); });
 
   if (!multiple && state.currentPdfFile) {
     renderActiveCard(state.currentPdfFile);
@@ -1172,14 +1193,7 @@ function buildDropZone(accept = ".pdf", multiple = false, onFileSelected) {
   dropZone.addEventListener("drop", (e) => {
     e.preventDefault();
     dropZone.classList.remove("dragover");
-    clearErrorSummary(toolConfigPanel);
-    if (multiple) {
-      onFileSelected(Array.from(e.dataTransfer.files));
-    } else if (e.dataTransfer.files[0]) {
-      const file = e.dataTransfer.files[0];
-      renderActiveCard(file);
-      onFileSelected(file);
-    }
+    selectFiles(e.dataTransfer.files);
   });
 
   container.appendChild(dropZone);
@@ -2395,6 +2409,9 @@ function findOccurrencesInTextContent(textContent, searchText) {
 }
 
 async function clientReplaceText(file, rules) {
+  if (rules.some((rule) => rule.preserve_style !== false)) {
+    throw new Error("Keeping the original PDF font requires the server. Please reconnect and retry; your document has not been changed.");
+  }
   if (!window.PDFLib) {
     throw new Error("Client PDF engine (pdf-lib) is loading. Please retry in a moment.");
   }
@@ -2782,6 +2799,7 @@ async function executeWordReplace() {
   const currentIndex = state.activeMatchIndex;
   const match = state.wordFindMatches[currentIndex];
   const replaceText = wfbReplaceInput.value;
+  const allowMetricFallback = document.getElementById("repAllowMetricFallback")?.checked ?? false;
   const originalMatchText = match.matchedText;
   const totalMatchesBefore = state.wordFindMatches.length;
 
@@ -2821,6 +2839,7 @@ async function executeWordReplace() {
       occurrence: match.occurrenceOnPage !== undefined ? match.occurrenceOnPage : 0,
       page_num: match.pageNum,
       preserve_style: true,
+      allow_metric_fallback: allowMetricFallback,
       cover_box: Boolean(state.wordFindCoverBox),
       match_case: Boolean(state.wordFindMatchCase),
     };
@@ -2839,6 +2858,7 @@ async function executeWordReplace() {
         formData.append("pages", String(match.pageNum));
         formData.append("single", "true");
         formData.append("preserve_style", "true");
+        formData.append("allow_metric_fallback", allowMetricFallback ? "true" : "false");
         formData.append("cover_box", state.wordFindCoverBox ? "true" : "false");
         formData.append("match_case", state.wordFindMatchCase ? "true" : "false");
         if (match.occurrenceOnPage !== undefined) {
@@ -2900,6 +2920,7 @@ async function executeWordReplaceAll() {
     return;
   }
   const replaceText = wfbReplaceInput.value;
+  const allowMetricFallback = document.getElementById("repAllowMetricFallback")?.checked ?? false;
 
   wfbBtnReplaceAll.disabled = true;
   wfbBtnReplaceAll.textContent = "Replacing All...";
@@ -2921,6 +2942,7 @@ async function executeWordReplaceAll() {
               replacement_text: replaceText,
               single: false,
               preserve_style: true,
+              allow_metric_fallback: allowMetricFallback,
               cover_box: Boolean(state.wordFindCoverBox),
               match_case: Boolean(state.wordFindMatchCase),
             },
@@ -2928,6 +2950,7 @@ async function executeWordReplaceAll() {
         );
         formData.append("single", "false");
         formData.append("preserve_style", "true");
+        formData.append("allow_metric_fallback", allowMetricFallback ? "true" : "false");
         formData.append("cover_box", state.wordFindCoverBox ? "true" : "false");
         formData.append("match_case", state.wordFindMatchCase ? "true" : "false");
 
@@ -5209,6 +5232,14 @@ function renderReplaceTextTool() {
         </span>
 
         <label class="form-checkbox-label" style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-top:8px;">
+          <input type="checkbox" id="repAllowMetricFallback" style="width:16px; height:16px; accent-color: var(--accent-sky);" />
+          <span style="font-weight:600; font-size:13px; color: var(--text-main);">Allow metric-compatible font when exact font is unavailable</span>
+        </label>
+        <span style="font-size:11px; color: var(--text-muted); display:block; margin-left:24px; margin-top:2px;">
+          Off by default. When enabled, only approved compatible families are used and the result includes a substitution warning.
+        </span>
+
+        <label class="form-checkbox-label" style="display:flex; align-items:center; gap:8px; cursor:pointer; margin-top:8px;">
           <input type="checkbox" id="repCoverBox" style="width:16px; height:16px; accent-color: var(--accent-sky);" />
           <span style="font-weight:600; font-size:13px; color: var(--text-main);">Cover original text with a box</span>
         </label>
@@ -5316,6 +5347,7 @@ function renderReplaceTextTool() {
     const findInputs = rulesList.querySelectorAll(".rule-find");
     const replaceInputs = rulesList.querySelectorAll(".rule-replace");
     const isPreserve = document.getElementById("repPreserveStyle")?.checked ?? true;
+    const allowMetricFallback = document.getElementById("repAllowMetricFallback")?.checked ?? false;
     const isCoverBox = document.getElementById("repCoverBox")?.checked ?? false;
     const isMatchCase = document.getElementById("repMatchCase")?.checked ?? false;
     const rules = [];
@@ -5328,6 +5360,7 @@ function renderReplaceTextTool() {
           search_text: search,
           replacement_text: replace,
           preserve_style: isPreserve,
+          allow_metric_fallback: allowMetricFallback,
           cover_box: isCoverBox,
           match_case: isMatchCase,
         });
@@ -5349,6 +5382,7 @@ function renderReplaceTextTool() {
       formData.append("file", state.currentPdfFile);
       formData.append("rules", JSON.stringify(rules));
       formData.append("preserve_style", isPreserve ? "true" : "false");
+      formData.append("allow_metric_fallback", allowMetricFallback ? "true" : "false");
       formData.append("cover_box", isCoverBox ? "true" : "false");
       formData.append("match_case", isMatchCase ? "true" : "false");
 
@@ -8298,7 +8332,7 @@ function renderAnalyticsResults(container, data) {
 }
 
 // =============================================================
-// Milestone 1: Smart Summarizer Tool
+// Extractive Summary Tool
 // =============================================================
 function renderSummarizerTool() {
   toolConfigPanel.innerHTML = `
@@ -8446,7 +8480,7 @@ function renderGroundedReport(container, report, source) {
 }
 
 // =============================================================
-// Milestone 2: AI Document Assistant & Sidecar Chat
+// PDF Analysis and evidence Q&A sidecar
 // =============================================================
 
 function jumpToPdfPage(pageNum) {
@@ -8511,7 +8545,7 @@ function openAiChatDrawer(forceOpen = false) {
   if (drawerCollab) drawerCollab.style.display = "none";
   if (drawerSecurity) drawerSecurity.style.display = "none";
 
-  // AI Chat sidecar is an interactive companion panel and MUST NOT display
+  // PDF Analysis is an interactive companion panel and MUST NOT display
   // the dark modal backdrop, allowing unobstructed document viewing & interaction
   if (backdrop) backdrop.style.display = "none";
   drawerAiChat.style.display = "flex";
@@ -8531,13 +8565,13 @@ function renderAiChatTool() {
     </div>
 
     <div class="panel-section">
-      <div class="section-label">AI Document Assistant</div>
+      <div class="section-label">PDF Analysis</div>
       <p style="font-size: 12px; line-height: 1.5; color: var(--text-muted); margin-bottom: 12px;">
         Ask for an overview or a fact stated directly in the PDF, such as “What is the payment term?”
       </p>
 
       <button type="button" class="btn-primary" id="btnOpenSidecarChat" style="width: 100%;">
-        ${getLucideSvg("sparkles", 14)} Open AI Chat Sidecar
+        ${getLucideSvg("sparkles", 14)} Open PDF Analysis
       </button>
     </div>
 
@@ -8813,15 +8847,12 @@ function renderTranslateTool() {
     </div>
 
     <div class="panel-section">
-      <div class="section-label">Privacy &amp; Security (F13)</div>
-      <div style="display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--text-secondary);">
-        <input type="checkbox" id="translateLocalFirst" checked style="margin-top: 2px;" />
-        <div>
-          <label for="translateLocalFirst" style="font-weight: 600; color: var(--text-main); cursor: pointer;">Local-First Privacy Gate (Zero Egress)</label>
-          <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">
-            Processing stays 100% offline using local translation memory and curated domain glossaries.
-          </p>
-        </div>
+      <div class="section-label">Privacy &amp; Security</div>
+      <div style="font-size: 12px; color: var(--text-secondary);">
+        <strong style="color: var(--text-main);">Local processing (zero document egress)</strong>
+        <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">
+          Translation uses deterministic local rules, translation memory, and curated domain glossaries. AI providers are disabled.
+        </p>
       </div>
     </div>
 
@@ -8864,8 +8895,6 @@ function renderTranslateTool() {
     const srcLang = document.getElementById("translateSourceLang")?.value || "auto";
     const tgtLang = document.getElementById("translateTargetLang")?.value || "es";
     const domain = document.getElementById("translateDomain")?.value || "general";
-    const localFirst = document.getElementById("translateLocalFirst")?.checked ?? true;
-    const allowExternal = !localFirst;
 
     if (!state.currentPdfFile && !customText) {
       renderErrorSummary(toolConfigPanel, "Please upload a document or enter custom text to translate.");
@@ -8887,7 +8916,7 @@ function renderTranslateTool() {
           target_language: tgtLang,
           domain: domain,
           scope: "selection",
-          allow_external_ai: allowExternal,
+          allow_external_ai: false,
         };
         const res = await fetch("/api/ai/translate", {
           method: "POST",
@@ -8903,7 +8932,7 @@ function renderTranslateTool() {
         formData.append("target_language", tgtLang);
         formData.append("domain", domain);
         formData.append("scope", selectedScope);
-        formData.append("allow_external_ai", allowExternal ? "true" : "false");
+        formData.append("allow_external_ai", "false");
 
         const res = await fetch("/api/ai/translate/file", {
           method: "POST",

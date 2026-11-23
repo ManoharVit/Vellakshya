@@ -27,7 +27,7 @@ test.describe('12-Item Production Readiness & Pre-Launch Checklist', () => {
     expect(btnBox).not.toBeNull();
     expect(btnBox.y).toBeLessThan(700);
 
-    // Header AI Chat button
+    // Header PDF Analysis button
     const btnAiChat = page.locator('#btnHeaderAiChat');
     await expect(btnAiChat).toBeVisible();
 

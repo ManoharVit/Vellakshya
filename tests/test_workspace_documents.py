@@ -23,6 +23,14 @@ def make_pdf(*lines: str) -> bytes:
         return pdf.tobytes()
 
 
+def make_paged_pdf(*pages: str) -> bytes:
+    with pymupdf.open() as pdf:
+        for text in pages:
+            page = pdf.new_page()
+            page.insert_text((72, 90), text)
+        return pdf.tobytes()
+
+
 def upload(client: TestClient, data: bytes, headers=OWNER) -> str:
     result = client.post(
         PATH, headers=headers, files={"file": ("sample.pdf", data, "application/pdf")}
@@ -45,6 +53,33 @@ def wait_for_stage(client: TestClient, document_id: str, flag: str) -> dict:
 
 def ask(client: TestClient, document_id: str, question: str):
     return client.post(f"{PATH}/{document_id}/ask", headers=OWNER, json={"question": question})
+
+
+def test_summary_worker_concurrency_is_bounded_and_started_as_a_batch() -> None:
+    assert workspace._bounded_summary_concurrency(None) == 3
+    assert workspace._bounded_summary_concurrency("invalid") == 3
+    assert workspace._bounded_summary_concurrency("1") == 2
+    assert workspace._bounded_summary_concurrency("2") == 2
+    assert workspace._bounded_summary_concurrency("4") == 4
+    assert workspace._bounded_summary_concurrency("9") == 4
+    assert 2 <= workspace.SUMMARY_CONCURRENCY <= 4
+    assert workspace._summary_slot.total_tokens == workspace.SUMMARY_CONCURRENCY
+
+    class Tasks:
+        calls: list[tuple[object, tuple[object, ...]]]
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def start_soon(self, function, *args) -> None:
+            self.calls.append((function, args))
+
+    tasks = Tasks()
+    workspace.start_workspace_workers(tasks)  # type: ignore[arg-type]
+    assert tasks.calls[0] == (workspace.run_workspace_worker, ("indexing",))
+    assert tasks.calls[1:] == [
+        (workspace.run_workspace_worker, ("summarizing",))
+    ] * workspace.SUMMARY_CONCURRENCY
 
 
 def test_upload_processes_once_and_chat_is_ready_before_summary(monkeypatch) -> None:
@@ -97,6 +132,50 @@ def test_upload_processes_once_and_chat_is_ready_before_summary(monkeypatch) -> 
         assert client.delete(f"{PATH}/{first}", headers=OWNER).status_code == 204
         assert client.get(f"{PATH}/{first}", headers=OWNER).status_code == 404
         client.delete(f"{PATH}/{other}", headers=OWNER)
+
+
+def test_page_scoped_summary_uses_only_requested_pages_and_validates_range() -> None:
+    data = make_paged_pdf(
+        "Page one records the cobalt inspection schedule for Monday morning.",
+        "Page two reports that the titanium seal passed its pressure inspection.",
+        "Page three lists the final archive and retention steps.",
+    )
+    with TestClient(app) as client:
+        document_id = upload(client, data)
+        wait_for_stage(client, document_id, "chat_ready")
+
+        workspace._save_answer(
+            document_id,
+            workspace._owner(OWNER["X-Workspace-Session"]),
+            "whats in page 2",
+            workspace.GroundedAnswer(answer="I can't answer based on the document.", citations=[]),
+        )
+        overview = ask(client, document_id, "whats in page 2")
+        assert overview.status_code == 200, overview.text
+        assert overview.json()["citations"]
+        assert {item["page"] for item in overview.json()["citations"]} == {2}
+        assert "titanium seal" in overview.json()["answer"].lower()
+
+        british = ask(client, document_id, "summarise page 2")
+        assert british.status_code == 200, british.text
+        assert british.json()["citations"]
+        assert {item["page"] for item in british.json()["citations"]} == {2}
+        assert "titanium seal" in british.json()["answer"].lower()
+
+        page_range = ask(client, document_id, "Summarize pages 2-3")
+        assert page_range.status_code == 200, page_range.text
+        assert page_range.json()["citations"]
+        assert {item["page"] for item in page_range.json()["citations"]} <= {2, 3}
+
+        natural_range = ask(client, document_id, "explain page 2 to 3")
+        assert natural_range.status_code == 200, natural_range.text
+        assert natural_range.json()["citations"]
+        assert {item["page"] for item in natural_range.json()["citations"]} <= {2, 3}
+
+        invalid = ask(client, document_id, "Summarize page 4")
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"] == "Choose pages between 1 and 3."
+        assert client.delete(f"{PATH}/{document_id}", headers=OWNER).status_code == 204
 
 
 def test_worker_lease_recovery_and_delete_fence() -> None:

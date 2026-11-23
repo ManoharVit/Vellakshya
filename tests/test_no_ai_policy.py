@@ -13,6 +13,7 @@ from app.ai.embeddings import EmbeddingProviderError, get_embedding_with_metadat
 from app.ai.grounded import answer_pdf, report_pdf
 from app.ai.models import RAGQueryRequest, SummarizeRequest, TranslationRequest
 from app.ai.summarizer import summarize_pdf_document
+from app.ai.translation import execute_document_translation
 from app.main import app
 
 
@@ -68,6 +69,28 @@ def test_pdf_analysis_and_summary_make_no_network_requests(monkeypatch) -> None:
     assert report.summary_mode == "extractive"
 
 
+def test_offline_glossary_makes_no_network_requests(monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("Offline glossary processing attempted a network request.")
+
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr(httpx.Client, "request", forbidden)
+
+    result = execute_document_translation(
+        TranslationRequest(
+            selected_text="Annual Compliance Report\nUnmatched తెలుగు text.",
+            source_language="en",
+            target_language="te",
+            domain="general",
+            allow_external_ai=False,
+        )
+    )
+
+    assert "వార్షిక అనుగుణత నివేదిక" in result.translated_text
+    assert result.complete_translation is False
+    assert result.coverage_percent == 50.0
+
+
 @pytest.mark.parametrize(
     ("path", "parameter"),
     [
@@ -92,10 +115,12 @@ def test_user_interface_uses_no_ai_product_names() -> None:
     html = (Path(__file__).parents[1] / "app/static/index.html").read_text()
     assert "PDF Analysis" in html
     assert "Extractive Summary" in html
+    assert "Offline Language Tools" in html
     for retired in (
         "AI Chat",
         "Smart Summarizer",
         "AI Document Assistant",
         "Chat with Document",
+        "Translate Document",
     ):
         assert retired not in html

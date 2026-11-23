@@ -5,6 +5,7 @@ Handles watermarking, pagination/Bates numbering, headers/footers, text replacem
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import fitz  # PyMuPDF
@@ -442,6 +443,76 @@ def _select_target_rect(
     return rects[0]
 
 
+def _rect_key(rect: fitz.Rect) -> tuple[float, float, float, float]:
+    return tuple(round(value, 3) for value in rect)
+
+
+def _word_level_targets(
+    page: fitz.Page,
+    candidate_rects: list[fitz.Rect],
+    selected_rects: list[fitz.Rect],
+    words: list[tuple],
+    search: str,
+    replacement: str,
+    match_case: bool,
+) -> list[dict]:
+    """Rebuild punctuation-connected words when only part of the word matched."""
+    selected_keys = {_rect_key(rect) for rect in selected_rects}
+    consumed: set[tuple[float, float, float, float]] = set()
+    targets: list[dict] = []
+    flags = 0 if match_case else re.IGNORECASE
+
+    for word in words:
+        word_rect = fitz.Rect(word[:4])
+        word_text = word[4]
+        contained = sorted(
+            (
+                rect
+                for rect in candidate_rects
+                if rect.x0 >= word_rect.x0 - 0.5
+                and rect.x1 <= word_rect.x1 + 0.5
+                and rect.y0 >= word_rect.y0 - 0.5
+                and rect.y1 <= word_rect.y1 + 0.5
+            ),
+            key=lambda rect: rect.x0,
+        )
+        chosen = {index for index, rect in enumerate(contained) if _rect_key(rect) in selected_keys}
+        if not chosen:
+            continue
+
+        text_matches = list(re.finditer(re.escape(search), word_text, flags))
+        if len(text_matches) != len(contained):
+            continue
+        if all(
+            text_matches[index].start() == 0 and text_matches[index].end() == len(word_text)
+            for index in chosen
+        ):
+            continue
+
+        parts: list[str] = []
+        cursor = 0
+        for index, match in enumerate(text_matches):
+            parts.append(word_text[cursor : match.start()])
+            parts.append(replacement if index in chosen else match.group())
+            cursor = match.end()
+        parts.append(word_text[cursor:])
+        targets.append(
+            {
+                "rect": word_rect,
+                "replacement": "".join(parts),
+                "count": len(chosen),
+            }
+        )
+        consumed.update(_rect_key(contained[index]) for index in chosen)
+
+    targets.extend(
+        {"rect": rect, "replacement": replacement, "count": 1}
+        for rect in selected_rects
+        if _rect_key(rect) not in consumed
+    )
+    return targets
+
+
 class ReplaceResult(tuple):
     def __new__(cls, pdf_bytes: bytes, count: int, warnings: list[str] | None = None):
         inst = super().__new__(cls, (pdf_bytes, count))
@@ -491,7 +562,8 @@ def replace_text_batch(
 
     Collision & Overflow Prevention:
       - Measures pixel width of replacement vs original text.
-      - If wider: shifts remaining words on the same line to the right.
+      - Shifts remaining words on the same line by the measured width difference,
+        preserving the original inter-word spacing.
       - If line passes right margin: shrinks font size (down to 85% limit).
       - If collision persists: records precise collision warning for user review.
       - If cover_box is False (default): applies fill=None to avoid visible white boxes.
@@ -567,15 +639,32 @@ def replace_text_batch(
             page_words = page.get_text("words")
             max_allowed_x = page.rect.width - 36.0  # 0.5 in right margin
 
+            targets = _word_level_targets(
+                page,
+                rects,
+                rects_to_process,
+                page_words,
+                clean_search,
+                replacement,
+                rule_match_case,
+            )
+
             # Sort targets by vertical position then horizontal
-            sorted_rects = sorted(rects_to_process, key=lambda r: (round(r.y0, 1), r.x0))
+            sorted_targets = sorted(
+                targets,
+                key=lambda target: (round(target["rect"].y0, 1), target["rect"].x0),
+            )
 
             # 1. Compute fonts, colors, and line deltas for all targets on this page
             match_data: list[dict] = []
-            for r in sorted_rects:
+            for target in sorted_targets:
+                r = target["rect"]
+                target_replacement = target["replacement"]
                 best_span = _find_matching_span(r, spans) if spans else None
                 if best_span and rule_preserve_style:
-                    final_font, measured_font = _preserved_font(fonts, best_span, replacement)
+                    final_font, measured_font = _preserved_font(
+                        fonts, best_span, target_replacement
+                    )
                 elif best_span and not font_name_override:
                     final_font = _map_to_standard_pdf_font(
                         best_span.get("font", ""), best_span.get("flags", 0)
@@ -628,17 +717,17 @@ def replace_text_batch(
                 )
 
                 if not (best_span and rule_preserve_style):
-                    final_font, measured_font = _writing_font(page, replacement, final_font)
+                    final_font, measured_font = _writing_font(page, target_replacement, final_font)
                 fonts.metrics[final_font] = measured_font
                 w_orig = r.width
                 w_new = (
-                    measured_font.text_length(replacement, fontsize=final_fs)
-                    if replacement
+                    measured_font.text_length(target_replacement, fontsize=final_fs)
+                    if target_replacement
                     else 0.0
                 )
 
                 flow_lines = []
-                if r.x0 + w_new > max_allowed_x and replacement:
+                if r.x0 + w_new > max_allowed_x and target_replacement:
                     same_line_has_other_words = any(
                         not r.intersects(fitz.Rect(word[:4]))
                         and (
@@ -650,7 +739,10 @@ def replace_text_batch(
                     )
                     if not same_line_has_other_words:
                         flow_lines = _wrapped_lines(
-                            replacement, measured_font, final_fs, max_allowed_x - r.x0
+                            target_replacement,
+                            measured_font,
+                            final_fs,
+                            max_allowed_x - r.x0,
                         )
                         _expand_text_space(
                             page,
@@ -661,7 +753,7 @@ def replace_text_batch(
                         )
                         w_new = r.width
 
-                delta = max(0.0, w_new - w_orig)
+                delta = w_new - w_orig
                 fill_col = (
                     (fill_bg_color if fill_bg_color is not None else _sample_bg_color(page, r))
                     if rule_cover_box
@@ -680,6 +772,8 @@ def replace_text_batch(
                         "fill": fill_col,
                         "w_new": w_new,
                         "flow_lines": flow_lines,
+                        "replacement": target_replacement,
+                        "count": target["count"],
                     }
                 )
 
@@ -706,15 +800,15 @@ def replace_text_batch(
                     if (prev["line_key"] == m["line_key"]) and prev["rect"].x1 <= r.x0 + 2.0
                 )
                 redactions.append((r, m["fill"]))
-                total_replaced += 1
+                total_replaced += m["count"]
                 if m["flow_lines"]:
                     continue
-                if replacement:
+                if m["replacement"]:
                     insert_pt = fitz.Point(r.x0 + shift, m["origin_y"])
                     insertions.append(
                         (
                             insert_pt,
-                            replacement,
+                            m["replacement"],
                             m["font"],
                             m["fs"],
                             m["color"],
@@ -742,7 +836,7 @@ def replace_text_batch(
                     for prev in match_data
                     if (prev["line_key"] == w_line_key) and prev["rect"].x1 <= w[0] + 2.0
                 )
-                if shift > 0.5:
+                if abs(shift) > 0.5:
                     if w_s and rule_preserve_style:
                         w_font, w_measured_font = _preserved_font(fonts, w_s, w[4])
                     else:

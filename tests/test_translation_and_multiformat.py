@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.ai.models import TranslationRequest
 from app.ai.translation import (
+    SUPPORTED_LANGUAGES,
     TranslationMemory,
     execute_document_translation,
     split_text_into_segments,
@@ -185,6 +186,93 @@ def test_offline_deterministic_translation_glossary():
     assert "balance general" in translated_fin.lower()
 
 
+def test_telugu_offline_glossary_reports_partial_coverage():
+    req = TranslationRequest(
+        selected_text="Annual Compliance Report\nThis sentence has no curated match.",
+        source_language="en-US",
+        target_language="te-IN",
+        domain="general",
+        allow_external_ai=False,
+    )
+
+    res = execute_document_translation(req)
+
+    assert SUPPORTED_LANGUAGES["te"] == "Telugu (తెలుగు)"
+    assert res.target_language == "te"
+    assert res.target_language_name == "Telugu (తెలుగు)"
+    assert "వార్షిక అనుగుణత నివేదిక" in res.translated_text
+    assert res.operation == "offline_glossary"
+    assert res.changed_segments == 1
+    assert res.unchanged_segments == 1
+    assert res.coverage_percent == 50.0
+    assert res.complete_translation is False
+    assert [segment.changed for segment in res.segments] == [True, False]
+
+
+def test_offline_glossary_preserves_unmatched_telugu_unicode_and_removes_controls():
+    source = "తెలుగు పాఠ్యం\x00 — కుటుంబం 👨‍👩‍👧‍👦"
+    req = TranslationRequest(
+        selected_text=source,
+        source_language="te",
+        target_language="es",
+        domain="general",
+        allow_external_ai=False,
+    )
+
+    res = execute_document_translation(req)
+
+    assert "\x00" not in res.original_text
+    assert "తెలుగు పాఠ్యం" in res.original_text
+    assert "👨‍👩‍👧‍👦" in res.original_text
+    assert res.translated_text == res.original_text
+    assert res.changed_segments == 0
+    assert res.coverage_percent == 0.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("target_language", "not a language", "Invalid language code"),
+        ("target_language", "xx", "No deterministic glossary pack"),
+        ("source_language", "../en", "Invalid language code"),
+        ("domain", "unknown-domain", "Unknown glossary domain"),
+    ],
+)
+def test_offline_glossary_rejects_malformed_or_unsupported_configuration(field, value, message):
+    data = {
+        "selected_text": "Annual Compliance Report",
+        "source_language": "en",
+        "target_language": "te",
+        "domain": "general",
+        field: value,
+    }
+    with pytest.raises(ValueError, match=message):
+        execute_document_translation(TranslationRequest(**data))
+
+
+def test_offline_glossary_rejects_empty_content():
+    with pytest.raises(ValueError, match="No content"):
+        execute_document_translation(
+            TranslationRequest(selected_text="\x00\r\n\t", target_language="te")
+        )
+
+
+def test_translation_memory_is_defensive_at_capacity():
+    with pytest.raises(ValueError, match="at least 1"):
+        TranslationMemory(max_size=0)
+
+    memory = TranslationMemory(max_size=1)
+    memory.put("en", "te", "general", "Status", "స్థితి", "local_deterministic", ["status"])
+    cached = memory.get("en", "te", "general", "Status")
+    assert cached is not None
+    cached["target_text"] = "mutated by caller"
+    assert memory.get("en", "te", "general", "Status")["target_text"] == "స్థితి"
+
+    memory.put("en", "te", "general", "Date", "తేదీ", "local_deterministic", ["date"])
+    assert memory.size() == 1
+    assert memory.get("en", "te", "general", "Date")["target_text"] == "తేదీ"
+
+
 def test_translation_local_first_privacy_gate_f13():
     req = TranslationRequest(
         selected_text="Annual Compliance Report\nEnd-to-end data encryption at rest and in transit",
@@ -245,6 +333,24 @@ def test_api_translate_glossaries_endpoint(client):
     assert "legal" in data["domains"]
     assert "financial" in data["domains"]
     assert "es" in data["supported_languages"]
+    assert data["supported_languages"]["te"] == "Telugu (తెలుగు)"
+    assert data["operation"] == "offline_glossary"
+    assert data["complete_translation"] is False
+
+
+def test_api_translate_rejects_unsupported_target_language(client):
+    resp = client.post(
+        "/api/ai/translate",
+        json={
+            "selected_text": "Annual Compliance Report",
+            "source_language": "en",
+            "target_language": "xx",
+            "domain": "general",
+            "allow_external_ai": False,
+        },
+    )
+    assert resp.status_code == 422
+    assert "No deterministic glossary pack" in resp.json()["detail"]
 
 
 def test_api_ingest_multi_format_markdown(client):

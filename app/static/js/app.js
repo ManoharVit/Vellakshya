@@ -390,7 +390,7 @@ const toolsConfig = {
     render: renderAiChatTool,
   },
   "translate": {
-    title: "Document Translation & Bilingual View",
+    title: "Offline Glossary & Bilingual View",
     icon: getLucideSvg("languages", 18),
     render: renderTranslateTool,
   },
@@ -8780,7 +8780,7 @@ function renderTranslateTool() {
         <div style="flex: 1;">
           <label style="font-size: 11px; font-weight: 600; color: var(--text-secondary); display: block; margin-bottom: 3px;">Source Language</label>
           <select id="translateSourceLang" class="form-select" style="width: 100%;">
-            <option value="auto">Auto-Detect</option>
+            <option value="auto">Default: English</option>
             <option value="en" selected>English</option>
             <option value="es">Spanish</option>
             <option value="fr">French</option>
@@ -8788,6 +8788,7 @@ function renderTranslateTool() {
             <option value="zh">Chinese</option>
             <option value="ja">Japanese</option>
             <option value="hi">Hindi</option>
+            <option value="te">Telugu (తెలుగు)</option>
             <option value="pt">Portuguese</option>
             <option value="it">Italian</option>
             <option value="ar">Arabic</option>
@@ -8804,6 +8805,7 @@ function renderTranslateTool() {
             <option value="zh">Chinese (中文)</option>
             <option value="ja">Japanese (日本語)</option>
             <option value="hi">Hindi (हिन्दी)</option>
+            <option value="te">Telugu (తెలుగు)</option>
             <option value="pt">Portuguese (Português)</option>
             <option value="it">Italian (Italiano)</option>
             <option value="ar">Arabic (العربية)</option>
@@ -8825,7 +8827,7 @@ function renderTranslateTool() {
     </div>
 
     <div class="panel-section">
-      <div class="section-label">Translation Scope</div>
+      <div class="section-label">Glossary Scope</div>
       <div class="segmented-control" style="display: flex; gap: 4px; margin-bottom: 8px;">
         <label class="scope-radio-btn" style="flex: 1; font-size: 11px; text-align: center; padding: 6px; border: 1px solid var(--border-color); border-radius: 4px; cursor: pointer;">
           <input type="radio" name="translateScope" value="full_document" checked style="display: none;" />
@@ -8842,7 +8844,7 @@ function renderTranslateTool() {
       </div>
 
       <div id="translateCustomTextWrap" style="display: none; margin-top: 8px;">
-        <textarea id="translateCustomText" class="form-control" rows="4" placeholder="Enter text to translate..." style="width: 100%; font-size: 12px;"></textarea>
+        <textarea id="translateCustomText" class="form-control" rows="4" placeholder="Enter text for offline glossary processing..." style="width: 100%; font-size: 12px;"></textarea>
       </div>
     </div>
 
@@ -8851,19 +8853,21 @@ function renderTranslateTool() {
       <div style="font-size: 12px; color: var(--text-secondary);">
         <strong style="color: var(--text-main);">Local processing (zero document egress)</strong>
         <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">
-          Translation uses deterministic local rules, translation memory, and curated domain glossaries. AI providers are disabled.
+          Applies deterministic local phrase rules and curated terminology only. Unmatched text remains unchanged. This is not semantic translation; AI providers are disabled.
         </p>
       </div>
     </div>
 
     <div class="panel-section">
       <button type="button" class="btn-primary" id="btnRunTranslation" style="width: 100%; justify-content: center; height: 34px; gap: 6px;">
-        ${getLucideSvg("languages", 14)} <span>Translate Document</span>
+        ${getLucideSvg("languages", 14)} <span>Apply Offline Glossary</span>
       </button>
     </div>
 
     <div id="translationResultsContainer" style="display: none; margin-top: 12px;"></div>
   `;
+
+  void populateTranslationLanguageOptions();
 
   // Handle scope radio styling and text box toggle
   const scopeRadios = toolConfigPanel.querySelectorAll('input[name="translateScope"]');
@@ -8897,7 +8901,7 @@ function renderTranslateTool() {
     const domain = document.getElementById("translateDomain")?.value || "general";
 
     if (!state.currentPdfFile && !customText) {
-      renderErrorSummary(toolConfigPanel, "Please upload a document or enter custom text to translate.");
+      renderErrorSummary(toolConfigPanel, "Please upload a document or enter custom text for glossary processing.");
       return;
     }
     clearErrorSummary(toolConfigPanel);
@@ -8905,7 +8909,7 @@ function renderTranslateTool() {
     const btn = document.getElementById("btnRunTranslation");
     const origHtml = btn.innerHTML;
     btn.disabled = true;
-    btn.innerHTML = `<span class="loading-spinner"></span> Translating (${tgtLang.toUpperCase()})...`;
+    btn.innerHTML = `<span class="loading-spinner"></span> Applying glossary (${tgtLang.toUpperCase()})...`;
 
     try {
       let respData = null;
@@ -8943,14 +8947,53 @@ function renderTranslateTool() {
       }
 
       showBilingualCanvas(respData);
-      showNotification(`Translation completed: ${respData.total_segments} segments aligned.`, "success");
+      showNotification(
+        `Offline glossary completed: ${respData.changed_segments}/${respData.total_segments} segments changed (${respData.coverage_percent}% coverage).`,
+        respData.changed_segments > 0 ? "success" : "info"
+      );
     } catch (err) {
-      renderErrorSummary(toolConfigPanel, `Translation failed: ${err.message || String(err)}`);
+      renderErrorSummary(toolConfigPanel, `Offline glossary processing failed: ${err.message || String(err)}`);
     } finally {
       btn.disabled = false;
       btn.innerHTML = origHtml;
     }
   });
+}
+
+async function populateTranslationLanguageOptions() {
+  const sourceSelect = document.getElementById("translateSourceLang");
+  const targetSelect = document.getElementById("translateTargetLang");
+  if (!sourceSelect || !targetSelect) return;
+
+  const selectedSource = sourceSelect.value || "en";
+  const selectedTarget = targetSelect.value || "es";
+  try {
+    const response = await fetch("/api/ai/translate/glossaries", { cache: "no-store" });
+    if (!response.ok) return;
+    const payload = await response.json();
+    const languages = payload?.supported_languages;
+    if (!languages || typeof languages !== "object" || Array.isArray(languages)) return;
+
+    const entries = Object.entries(languages)
+      .filter(([code, label]) => /^[a-z]{2,3}$/.test(code) && typeof label === "string" && label.trim())
+      .sort((left, right) => left[1].localeCompare(right[1]));
+    if (!entries.length) return;
+
+    sourceSelect.replaceChildren(new Option("Default: English glossary source", "auto"));
+    targetSelect.replaceChildren();
+    entries.forEach(([code, label]) => {
+      sourceSelect.add(new Option(label, code));
+      targetSelect.add(new Option(label, code));
+    });
+    sourceSelect.value = [...sourceSelect.options].some(option => option.value === selectedSource)
+      ? selectedSource
+      : "auto";
+    targetSelect.value = [...targetSelect.options].some(option => option.value === selectedTarget)
+      ? selectedTarget
+      : entries[0][0];
+  } catch (_error) {
+    // The static, offline-safe language list remains usable if capability discovery fails.
+  }
 }
 
 function showBilingualCanvas(data) {
@@ -8966,7 +9009,7 @@ function showBilingualCanvas(data) {
   if (domainBadge) domainBadge.textContent = `${(data.domain || "general").toUpperCase()} DOMAIN`;
   if (langPair) langPair.textContent = `${data.source_language_name} ➔ ${data.target_language_name}`;
   if (statsBadge) {
-    statsBadge.textContent = `${data.total_segments} segments • Expansion: ${data.average_expansion_factor}x (${data.overflow_risk} risk) • ${data.provider === "local_deterministic" ? "Offline" : "Cloud"}`;
+    statsBadge.textContent = `${data.changed_segments}/${data.total_segments} changed • ${data.coverage_percent}% glossary coverage • Offline`;
   }
 
   // Populate source and target segments
@@ -8976,7 +9019,7 @@ function showBilingualCanvas(data) {
   const tgtHeader = document.getElementById("bilingualTargetColHeader");
 
   if (srcHeader) srcHeader.textContent = `Source (${data.source_language_name})`;
-  if (tgtHeader) tgtHeader.textContent = `Target (${data.target_language_name})`;
+  if (tgtHeader) tgtHeader.textContent = `Glossary Result (${data.target_language_name})`;
 
   if (srcCol) srcCol.replaceChildren();
   if (tgtCol) tgtCol.replaceChildren();
@@ -8997,6 +9040,14 @@ function showBilingualCanvas(data) {
       tgtEl.style.fontSize = `${Math.round(13 * seg.suggested_font_scale)}px`;
     }
     tgtEl.textContent = seg.target_text;
+
+    if (!seg.changed) {
+      tgtEl.classList.add("seg-unchanged");
+      const unchangedBadge = document.createElement("span");
+      unchangedBadge.className = "seg-meta-badge";
+      unchangedBadge.textContent = "No glossary match";
+      tgtEl.appendChild(unchangedBadge);
+    }
 
     if (seg.glossary_terms_applied && seg.glossary_terms_applied.length > 0) {
       const badge = document.createElement("span");
@@ -9072,7 +9123,7 @@ function showBilingualCanvas(data) {
     btnCopy.onclick = () => {
       if (data.translated_text) {
         navigator.clipboard.writeText(data.translated_text);
-        showNotification("Copied translated document to clipboard.", "success");
+        showNotification("Copied offline glossary result to clipboard.", "success");
       }
     };
   }

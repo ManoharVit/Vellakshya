@@ -190,6 +190,28 @@ def test_bundled_dejavu_bold_recovers_subset_for_delivery_plan_title(monkeypatch
         assert "Two-Month Delivery Plan" not in pdf[0].get_text()
 
 
+def test_bundled_dejavu_bold_preserves_compound_suffix_for_partial_replacement(monkeypatch):
+    font_path = Path(__file__).parents[1] / "app/assets/pdf-fonts/dejavu/DejaVuSans-Bold.ttf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_font(fontname="Title", fontfile=str(font_path))
+        page.insert_text((60, 90), "Two-Month Delivery Plan", fontname="Title", fontsize=18)
+        doc.subset_fonts()
+        source = doc.tobytes()
+    monkeypatch.delenv("PDF_FONT_DIRS", raising=False)
+    pdf_fonts.clear_font_cache()
+    try:
+        output, count = editor.replace_text(source, "Two", "Three")
+    finally:
+        pdf_fonts.clear_font_cache()
+    with pymupdf.open(stream=output, filetype="pdf") as pdf:
+        page = pdf[0]
+        assert count == 1
+        assert " ".join(page.get_text().split()) == "Three-Month Delivery Plan"
+        assert page.search_for("Three-Month")
+        assert any(row[4].startswith("VellaOriginal") for row in page.get_fonts())
+
+
 def _unembedded_named_pdf(base_font):
     with pymupdf.open() as doc:
         page = doc.new_page()
@@ -335,6 +357,52 @@ def test_ambiguous_external_face_is_rejected(tmp_path, monkeypatch):
             )
     finally:
         pdf_fonts.clear_font_cache()
+
+
+def test_selected_span_resolves_same_named_embedded_fonts_by_metrics():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=612, height=300)
+        page.insert_font(fontname="First", fontbuffer=fixture_font(width_offset=0))
+        page.insert_font(fontname="Second", fontbuffer=fixture_font(width_offset=60))
+        page.insert_text(
+            (60, 90), "Performance Improvement Plan", fontname="First", fontsize=12
+        )
+        page.insert_text(
+            (60, 140), "Quantization pipeline", fontname="Second", fontsize=12
+        )
+        original_word = page.search_for("Performance")[0]
+        original_next = page.search_for("Improvement")[0]
+        original_gap = original_next.x0 - original_word.x1
+        source = doc.tobytes()
+
+    output, count = editor.replace_text(source, "Performance", "Per")
+
+    with pymupdf.open(stream=output, filetype="pdf") as pdf:
+        page = pdf[0]
+        replacement = page.search_for("Per")
+        following = page.search_for("Improvement")
+        assert count == 1
+        assert "Per Improvement Plan" in page.get_text()
+        assert "Quantization pipeline" in page.get_text()
+        assert len(replacement) == len(following) == 1
+        assert following[0].x0 - replacement[0].x1 == pytest.approx(original_gap, abs=0.02)
+
+
+def test_indistinguishable_same_named_embedded_fonts_remain_rejected():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=612, height=300)
+        page.insert_font(fontname="First", fontbuffer=fixture_font(extra_chars="Ω"))
+        page.insert_font(fontname="Second", fontbuffer=fixture_font(extra_chars="Ж"))
+        page.insert_text(
+            (60, 90), "Performance Improvement Plan", fontname="First", fontsize=12
+        )
+        page.insert_text(
+            (60, 140), "Quantization pipeline", fontname="Second", fontsize=12
+        )
+        source = doc.tobytes()
+
+    with pytest.raises(editor.PdfEditError, match="selected run does not distinguish"):
+        editor.replace_text(source, "Performance", "Per")
 
 
 def test_unembedded_custom_font_is_not_silently_replaced_with_helvetica():

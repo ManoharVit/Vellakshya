@@ -4,6 +4,53 @@ import pytest
 from app.services import editor
 
 
+@pytest.mark.parametrize(
+    ("replacement", "expected"),
+    [("Three", "Three-Month Delivery Plan"), ("A", "A-Month Delivery Plan")],
+)
+def test_partial_hyphenated_word_replacement_preserves_suffix_and_spacing(replacement, expected):
+    with pymupdf.open() as source:
+        page = source.new_page(width=612, height=300)
+        page.insert_text((60, 90), "Two-Month Delivery Plan", fontsize=18)
+        original_compound = page.search_for("Two-Month")[0]
+        original_delivery = page.search_for("Delivery")[0]
+        original_gap = original_delivery.x0 - original_compound.x1
+        original = source.tobytes()
+
+    result = editor.replace_text(original, "Two", replacement)
+
+    with pymupdf.open(stream=result.pdf_bytes, filetype="pdf") as output:
+        page = output[0]
+        assert result.count == 1
+        assert " ".join(page.get_text().split()) == expected
+        compound = page.search_for(f"{replacement}-Month")
+        delivery = page.search_for("Delivery")
+        assert len(compound) == len(delivery) == 1
+        assert delivery[0].x0 - compound[0].x1 == pytest.approx(original_gap, abs=0.02)
+
+
+def test_shorter_replacement_preserves_original_interword_gap():
+    with pymupdf.open() as source:
+        page = source.new_page(width=612, height=300)
+        page.insert_text((60, 90), "Performance Improvement Plan", fontsize=12)
+        original_word = page.search_for("Performance")[0]
+        original_next = page.search_for("Improvement")[0]
+        original_gap = original_next.x0 - original_word.x1
+        original = source.tobytes()
+
+    result = editor.replace_text(original, "Performance", "Per")
+
+    with pymupdf.open(stream=result.pdf_bytes, filetype="pdf") as output:
+        page = output[0]
+        replacement = page.search_for("Per")
+        following = page.search_for("Improvement")
+        assert result.count == 1
+        assert " ".join(page.get_text().split()) == "Per Improvement Plan"
+        assert len(replacement) == len(following) == 1
+        assert following[0].x0 - replacement[0].x1 == pytest.approx(original_gap, abs=0.02)
+        assert following[0].x0 < original_next.x0
+
+
 @pytest.mark.parametrize("positions", [(50, 330), (50, 150, 250)])
 def test_replace_all_preserves_separated_runs(positions):
     with pymupdf.open() as source:

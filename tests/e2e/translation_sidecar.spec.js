@@ -3,7 +3,7 @@ const { test, expect } = require("@playwright/test");
 
 const BASE_URL = process.env.TEST_URL || "http://127.0.0.1:8000";
 
-test.describe("Milestone 3: Translation & Multi-Format Ingestion E2E", () => {
+test.describe("Milestone 3: Offline Glossary & Multi-Format Ingestion E2E", () => {
   test.beforeEach(async ({ page }) => {
     await page.goto(BASE_URL);
     await page.waitForLoadState("networkidle");
@@ -24,13 +24,14 @@ test.describe("Milestone 3: Translation & Multi-Format Ingestion E2E", () => {
 
     // Verify tool panel title & sections
     const headerTitle = page.locator("#currentToolTitle");
-    await expect(headerTitle).toContainText("Translation");
+    await expect(headerTitle).toContainText("Offline Glossary");
 
     const srcLang = page.locator("#translateSourceLang");
     await expect(srcLang).toBeVisible();
 
     const tgtLang = page.locator("#translateTargetLang");
     await expect(tgtLang).toBeVisible();
+    await expect(tgtLang.locator('option[value="te"]')).toHaveText("Telugu (తెలుగు)");
 
     const domainSelect = page.locator("#translateDomain");
     await expect(domainSelect).toBeVisible();
@@ -43,7 +44,7 @@ test.describe("Milestone 3: Translation & Multi-Format Ingestion E2E", () => {
     await expect(runBtn).toBeVisible();
   });
 
-  test("should translate custom text and display side-by-side bilingual view", async ({ page }) => {
+  test("should apply a custom glossary and display side-by-side evidence", async ({ page }) => {
     // Open Translation tool
     await page.locator('.nav-item[data-tool="translate"]').click();
 
@@ -83,6 +84,7 @@ test.describe("Milestone 3: Translation & Multi-Format Ingestion E2E", () => {
 
     await expect(srcSegs).toHaveCount(2);
     await expect(tgtSegs).toHaveCount(2);
+    await expect(page.locator("#bilingualStatsBadge")).toContainText("glossary coverage");
 
     // Verify hover pairing
     await srcSegs.first().hover();
@@ -103,6 +105,24 @@ test.describe("Milestone 3: Translation & Multi-Format Ingestion E2E", () => {
         fullPage: false,
       });
     }
+  });
+
+  test("should apply the Telugu pack and identify unmatched text", async ({ page }) => {
+    await page.locator('.nav-item[data-tool="translate"]').click();
+    await page.locator('label.scope-radio-btn:has(input[value="selection"])').click();
+    await page.locator("#translateCustomText").fill(
+      "Annual Compliance Report\nThis sentence has no curated match."
+    );
+    await page.selectOption("#translateDomain", "general");
+    await page.selectOption("#translateTargetLang", "te");
+    await page.locator("#btnRunTranslation").click();
+
+    const targetSegments = page.locator("#bilingualTargetSegments .bilingual-segment");
+    await expect(targetSegments).toHaveCount(2);
+    await expect(targetSegments.first()).toContainText("వార్షిక అనుగుణత నివేదిక");
+    await expect(targetSegments.nth(1)).toContainText("No glossary match");
+    await expect(page.locator("#bilingualStatsBadge")).toContainText("1/2 changed");
+    await expect(page.locator("#bilingualStatsBadge")).toContainText("50% glossary coverage");
   });
 
   test("should ingest multi-format Markdown document and load into workspace", async ({ page }) => {

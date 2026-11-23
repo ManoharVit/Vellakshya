@@ -243,6 +243,102 @@ def _compatible_alias(key):
     return None
 
 
+def _trace_for_span(traces, span):
+    """Find the text trace that rendered a selected extraction span."""
+    try:
+        span_rect = fitz.Rect(span["bbox"])
+        span_size = float(span.get("size", 0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    key = _name(span.get("font", ""))
+    ranked = []
+    for trace in traces:
+        if _name(trace.get("font", "")) != key:
+            continue
+        if span_size and abs(float(trace.get("size", 0)) - span_size) > 0.25:
+            continue
+        trace_rect = fitz.Rect(trace.get("bbox", (0, 0, 0, 0)))
+        overlap = span_rect & trace_rect
+        area = overlap.get_area() if overlap.is_valid else 0.0
+        if area > 0:
+            ranked.append((area, trace))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    if len(ranked) > 1 and abs(ranked[0][0] - ranked[1][0]) < 0.01:
+        return None
+    return ranked[0][1]
+
+
+def _trace_glyph_match(buffer, trace):
+    """Return whether a font's Unicode cmap agrees with observed trace glyph IDs."""
+    if not trace:
+        return None
+    try:
+        with TTFont(io.BytesIO(buffer), lazy=True) as table:
+            cmap = table.getBestCmap() or {}
+            glyph_order = table.getGlyphOrder()
+            checked = 0
+            for codepoint, glyph_id, _, _ in trace.get("chars", ()):
+                if not 0 < codepoint <= 0x10FFFF or not 0 <= glyph_id < len(glyph_order):
+                    continue
+                glyph_name = cmap.get(codepoint)
+                if glyph_name is None:
+                    continue
+                checked += 1
+                if glyph_order[glyph_id] != glyph_name:
+                    return False
+            return True if checked else None
+    except (TTLibError, KeyError, UnicodeError, OSError, ValueError):
+        return None
+
+
+def _style_matches(span, font):
+    flags = int(span.get("flags", 0))
+    return bool(flags & 16) == bool(font.flags.get("bold")) and bool(flags & 2) == bool(
+        font.flags.get("italic")
+    )
+
+
+def _candidate_width_error(span, font):
+    text = span.get("text", "")
+    try:
+        size = float(span.get("size", 0))
+        width = float(span["bbox"][2]) - float(span["bbox"][0])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not text or not size or not _covers(font, text):
+        return None
+    return abs(font.text_length(text, fontsize=size) - width)
+
+
+def _select_embedded_candidate(candidates, span, traces):
+    """Resolve same-named embedded resources from the selected run's evidence."""
+    trace = _trace_for_span(traces, span)
+    ranked = []
+    for digest, candidate in candidates.items():
+        buffer, font, _, _ = candidate
+        glyph_match = _trace_glyph_match(buffer, trace)
+        if glyph_match is False or not _style_matches(span, font):
+            continue
+        width_error = _candidate_width_error(span, font)
+        if width_error is None:
+            continue
+        ranked.append((glyph_match is True, width_error, digest, candidate))
+    if not ranked:
+        return candidates
+
+    traced = [item for item in ranked if item[0]]
+    pool = traced or ranked
+    pool.sort(key=lambda item: item[1])
+    tolerance = max(0.5, float(span.get("size", 0)) * 0.05)
+    if pool[0][1] > tolerance:
+        return candidates
+    if len(pool) > 1 and abs(pool[1][1] - pool[0][1]) <= 0.05:
+        return candidates
+    return {pool[0][2]: pool[0][3]}
+
+
 class OriginalFonts:
     """Capture resources before redaction and reuse them throughout one page edit."""
 
@@ -283,10 +379,6 @@ class OriginalFonts:
     def resolve(self, span, text):
         name = span.get("font", "")
         key = _name(name)
-        if key in self.chosen:
-            fontname, font = self.chosen[key]
-            if _covers(font, text):
-                return fontname, font
         candidates = {}
         for resource in self.resources:
             xref, _, _, basename, _, _, _ = resource
@@ -300,10 +392,18 @@ class OriginalFonts:
             buffer, font, aliases = self.loaded[xref]
             if key in aliases and font is not None:
                 candidates[hashlib.sha256(buffer).hexdigest()] = (buffer, font, aliases, xref)
+        multiple_candidates = len(candidates) > 1
+        if multiple_candidates:
+            candidates = _select_embedded_candidate(candidates, span, self.traces)
         if len(candidates) > 1:
             raise OriginalFontError(
-                f"More than one embedded font matches {name}. Select an unambiguous text run."
+                f"More than one embedded font matches {name}, and the selected run "
+                "does not distinguish them."
             )
+        if not multiple_candidates and key in self.chosen:
+            fontname, font = self.chosen[key]
+            if _covers(font, text):
+                return fontname, font
 
         resolved = None
         embedded_failure = False
@@ -367,6 +467,7 @@ class OriginalFonts:
             )
 
         fontname, font = resolved
-        self.chosen[key] = (fontname, font)
+        if not multiple_candidates:
+            self.chosen[key] = (fontname, font)
         self.metrics[fontname] = font
         return fontname, font

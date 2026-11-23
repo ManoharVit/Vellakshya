@@ -243,6 +243,10 @@ class TranslatedSegment(BaseModel):
         default=1.0, description="Recommended font scale (0.7 - 1.0) to prevent overflow"
     )
     glossary_terms_applied: list[str] = Field(default_factory=list)
+    changed: bool = Field(
+        default=False,
+        description="Whether deterministic glossary processing changed the source segment.",
+    )
 
 
 class TranslationRequest(BaseModel):
@@ -251,7 +255,7 @@ class TranslationRequest(BaseModel):
     source_language: str = Field(default="auto", description="Source ISO language code or 'auto'")
     target_language: str = Field(
         default="es",
-        description="Target ISO language code (e.g. es, fr, de, hi, zh, ja, ar, it, pt)",
+        description="Target ISO language code (e.g. es, fr, de, hi, te, zh, ja, ar, it, pt)",
     )
     domain: str = Field(
         default="general", description="general, legal, financial, medical, technical"
@@ -280,6 +284,19 @@ class TranslationResponse(BaseModel):
     memory_cache_hits: int = 0
     provider: Literal["local_deterministic"] = Field(
         description="Deterministic local translation provider."
+    )
+    operation: Literal["offline_glossary"] = "offline_glossary"
+    changed_segments: int = 0
+    unchanged_segments: int = 0
+    coverage_percent: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=100.0,
+        description="Percentage of source segments changed by an exact phrase or glossary rule.",
+    )
+    complete_translation: Literal[False] = Field(
+        default=False,
+        description="Always false: deterministic glossary substitution is not semantic translation.",
     )
     average_expansion_factor: float = 1.0
     overflow_risk: str = Field(default="low", description="'low', 'moderate', or 'high'")

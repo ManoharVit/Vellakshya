@@ -696,7 +696,11 @@ async def download_ingested_pdf_endpoint(
     )
 
 
-@router.post("/translate", response_model=TranslationResponse, summary="Translate Document or Text")
+@router.post(
+    "/translate",
+    response_model=TranslationResponse,
+    summary="Apply an Offline Glossary to Document Text",
+)
 async def translate_text_endpoint(
     req: TranslationRequest,
     request: Request,
@@ -705,7 +709,7 @@ async def translate_text_endpoint(
     token: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ) -> TranslationResponse:
-    """Bilingual layout-preserving translation with domain glossaries and privacy gates."""
+    """Apply deterministic terminology rules without models or document egress."""
     client_ip = request.client.host if request.client else "127.0.0.1"
     if not check_rate_limit(client_ip):
         raise HTTPException(status_code=429, detail="Rate limit exceeded. Please wait a minute.")
@@ -725,11 +729,16 @@ async def translate_text_endpoint(
                     detail="Access denied: You do not own this document in the AI index.",
                 )
 
-    return execute_document_translation(req)
+    try:
+        return execute_document_translation(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post(
-    "/translate/file", response_model=TranslationResponse, summary="Upload PDF/Doc and Translate"
+    "/translate/file",
+    response_model=TranslationResponse,
+    summary="Upload a Document and Apply an Offline Glossary",
 )
 async def translate_file_endpoint(
     file: UploadFile = File(...),
@@ -739,7 +748,7 @@ async def translate_file_endpoint(
     allow_external_ai: bool = Form(False),
     scope: str = Form("full_document"),
 ) -> TranslationResponse:
-    """Uploads file directly and runs bilingual layout-preserving translation."""
+    """Upload a file and apply deterministic terminology rules to extracted text."""
     import time
 
     import fitz
@@ -777,7 +786,10 @@ async def translate_file_endpoint(
         scope=scope,
         allow_external_ai=allow_external_ai,
     )
-    return execute_document_translation(req)
+    try:
+        return execute_document_translation(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/translate/glossaries", summary="List Available Translation Glossaries and Languages")
@@ -785,6 +797,10 @@ async def list_translation_glossaries_endpoint() -> dict[str, Any]:
     """Returns list of supported domain glossaries and language codes."""
     return {
         "status": "success",
+        "operation": "offline_glossary",
+        "complete_translation": False,
+        "accepts_any_unicode_source": True,
+        "target_mode": "curated_pack_only",
         "supported_languages": SUPPORTED_LANGUAGES,
         "domains": list(DOMAIN_GLOSSARIES.keys()),
         "glossaries": {dom: list(terms.keys()) for dom, terms in DOMAIN_GLOSSARIES.items()},

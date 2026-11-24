@@ -149,9 +149,7 @@ def prepare_pdf(data: bytes) -> str:
         )
         with timed_stage("embedding", "prepare_pdf", context_count=len(contexts)):
             vectors = [
-                generate_deterministic_embedding(
-                    search_text(f"{p.heading}\n{p.text}"), _VECTOR_DIM
-                )
+                generate_deterministic_embedding(search_text(f"{p.heading}\n{p.text}"), _VECTOR_DIM)
                 for p in contexts
             ]
         texts = [search_text(f"{item.heading}\n{item.text}") for item in contexts]

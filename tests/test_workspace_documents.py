@@ -77,9 +77,10 @@ def test_summary_worker_concurrency_is_bounded_and_started_as_a_batch() -> None:
     tasks = Tasks()
     workspace.start_workspace_workers(tasks)  # type: ignore[arg-type]
     assert tasks.calls[0] == (workspace.run_workspace_worker, ("indexing",))
-    assert tasks.calls[1:] == [
-        (workspace.run_workspace_worker, ("summarizing",))
-    ] * workspace.SUMMARY_CONCURRENCY
+    assert (
+        tasks.calls[1:]
+        == [(workspace.run_workspace_worker, ("summarizing",))] * workspace.SUMMARY_CONCURRENCY
+    )
 
 
 def test_upload_processes_once_and_chat_is_ready_before_summary(monkeypatch) -> None:

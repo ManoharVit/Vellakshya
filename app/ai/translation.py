@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import unicodedata
+from functools import lru_cache
 from typing import Any, Optional
 
 from app.ai.models import TranslatedSegment, TranslationRequest, TranslationResponse
@@ -602,6 +603,21 @@ DOMAIN_GLOSSARIES: dict[str, dict[str, dict[str, str]]] = {
 
 # Common phrase dictionary for offline deterministic translation
 OFFLINE_PHRASE_MAPPINGS: dict[str, dict[str, str]] = {
+    "action": {"hi": "कार्रवाई", "te": "చర్య"},
+    "final review": {"hi": "अंतिम समीक्षा", "te": "తుది సమీక్ష"},
+    "completion evidence": {"hi": "कार्य पूरा होने का प्रमाण", "te": "పని పూర్తయినట్లు ఆధారం"},
+    "screen share": {"hi": "स्क्रीन साझा करना", "te": "స్క్రీన్ షేరింగ్"},
+    "sample questions": {"hi": "नमूना प्रश्न", "te": "నమూనా ప్రశ్నలు"},
+    "meeting minutes": {"hi": "बैठक का कार्यवृत्त", "te": "సమావేశపు కార్యవివరాలు"},
+    "a test call works": {"hi": "परीक्षण कॉल सफल है", "te": "పరీక్ష కాల్ విజయవంతమైంది"},
+    "a shared editor is readable": {
+        "hi": "साझा किया गया एडिटर पढ़ने योग्य है",
+        "te": "షేర్ చేసిన ఎడిటర్‌లోని వచనం చదవగలిగేలా ఉంది",
+    },
+    "answer aloud without reading, then check the answer": {
+        "hi": "बिना पढ़े बोलकर जवाब दें, फिर अपना जवाब जाँचें",
+        "te": "చదవకుండా బిగ్గరగా సమాధానం చెప్పండి, తర్వాత మీ సమాధానాన్ని సరిచూసుకోండి",
+    },
     "annual compliance report": {
         "es": "Informe Anual de Cumplimiento",
         "fr": "Rapport Annuel de Conformité",
@@ -859,6 +875,45 @@ def split_text_into_segments(text: str) -> list[dict[str, Any]]:
     return segments
 
 
+_PAGE_REFERENCE_PATTERN = (
+    r"(?:(?ai:use|see)|(?ai:refer)\s+(?ai:to))\s+(?ai:page)\s+(?P<page>[1-9][0-9]*)"
+    r"(?P<page_suffix>\.\d+|,\s*\d+|\s*[-–—/]\s*\d+)?"
+)
+_DURATION_PATTERN = r"(?P<minutes>[0-9]+(?:[.,][0-9]+)?)\s+(?ai:minutes)"
+_PAGE_REFERENCE_TEMPLATES = {"hi": "पृष्ठ {page} देखें", "te": "{page}వ పేజీ చూడండి"}
+_DURATION_TEMPLATES = {"hi": "{minutes} मिनट", "te": "{minutes} నిమిషాలు"}
+
+
+@lru_cache(maxsize=64)
+def _compile_inline_matcher(
+    target_lang: str, domain: str
+) -> tuple[re.Pattern[str], dict[str, str]]:
+    """Compile longest-first English terms while keeping Unicode text boundaries."""
+    terms = {
+        term: translations[target_lang]
+        for glossary in (DOMAIN_GLOSSARIES["general"], DOMAIN_GLOSSARIES.get(domain, {}))
+        for term, translations in glossary.items()
+        if target_lang in translations
+    }
+    terms.update(
+        (phrase, translations[target_lang])
+        for phrase, translations in OFFLINE_PHRASE_MAPPINGS.items()
+        if " " in phrase and target_lang in translations
+    )
+    # Scope ASCII case folding to the English terms so lookalikes cannot produce
+    # dictionary keys that differ from the matched term. Keep PDF whitespace Unicode-aware.
+    patterns = [
+        r"\s+".join(rf"(?ai:{re.escape(word)})" for word in term.split())
+        for term in sorted(terms, key=len, reverse=True)
+    ]
+    if target_lang in _PAGE_REFERENCE_TEMPLATES:
+        patterns.insert(0, _PAGE_REFERENCE_PATTERN)
+    if target_lang in _DURATION_TEMPLATES:
+        patterns.insert(0, _DURATION_PATTERN)
+    pattern = rf"\b(?:{'|'.join(patterns)})\b" if patterns else r"(?!)"
+    return re.compile(pattern), terms
+
+
 def translate_segment_deterministic(
     text: str,
     target_lang: str,
@@ -870,7 +925,7 @@ def translate_segment_deterministic(
     2. Identifies and maps domain glossary terms.
     3. Translates dates, statuses, metrics, and connective tokens.
     """
-    clean_lower = text.strip().lower()
+    clean_lower = " ".join(text.lower().split())
     applied_terms: list[str] = []
 
     # 1. Exact phrase match
@@ -879,20 +934,23 @@ def translate_segment_deterministic(
         if target_lang in mapping:
             return mapping[target_lang], [text.strip()]
 
-    # 2. Domain glossary term substitution
-    translated = text
-    glossary = DOMAIN_GLOSSARIES.get(domain, {})
-    general_glossary = DOMAIN_GLOSSARIES.get("general", {})
+    # Match phrases and glossary terms against the original text in one pass.
+    inline_matcher, terms = _compile_inline_matcher(target_lang, domain)
 
-    combined_terms = {**general_glossary, **glossary}
+    def replace_match(match: re.Match[str]) -> str:
+        captures = match.groupdict()
+        if captures.get("page_suffix"):
+            # Keep an ambiguous range or decimal reference intact.
+            return match[0]
+        term = " ".join(match[0].lower().split())
+        applied_terms.append(term)
+        if page := captures.get("page"):
+            return _PAGE_REFERENCE_TEMPLATES[target_lang].format(page=page)
+        if minutes := captures.get("minutes"):
+            return _DURATION_TEMPLATES[target_lang].format(minutes=minutes)
+        return terms[term]
 
-    for term, translations in combined_terms.items():
-        if target_lang in translations:
-            pattern = re.compile(rf"\b{re.escape(term)}\b", re.IGNORECASE)
-            if pattern.search(translated):
-                target_term = translations[target_lang]
-                translated = pattern.sub(target_term, translated)
-                applied_terms.append(term)
+    translated = inline_matcher.sub(replace_match, text)
 
     # 3. Common words / structural connectors if translating to Spanish (default test language)
     if target_lang == "es":
@@ -915,7 +973,7 @@ def translate_segment_deterministic(
             pattern = re.compile(rf"\b{re.escape(w)}\b", re.IGNORECASE)
             translated = pattern.sub(tr, translated)
 
-    return translated, applied_terms
+    return translated, list(dict.fromkeys(applied_terms))
 
 
 def execute_document_translation(req: TranslationRequest) -> TranslationResponse:

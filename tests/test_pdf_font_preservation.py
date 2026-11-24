@@ -145,9 +145,7 @@ def test_subset_without_requested_glyph_rejects_before_returning_modified_pdf():
 
 @pytest.mark.parametrize("replacement", ["ZEBRA", "café ₹500", "हिन्दी 中文"])
 def test_subset_recovers_exact_installed_face_offline(tmp_path, monkeypatch, replacement):
-    (tmp_path / "VellaFontFixture-Regular.ttf").write_bytes(
-        fixture_font(extra_chars="हिन्दी中文")
-    )
+    (tmp_path / "VellaFontFixture-Regular.ttf").write_bytes(fixture_font(extra_chars="हिन्दी中文"))
     monkeypatch.setenv("PDF_FONT_DIRS", str(tmp_path))
     monkeypatch.setattr(pdf_fonts, "_font_roots", lambda: ((0, str(tmp_path)),))
     pdf_fonts.clear_font_cache()
@@ -164,16 +162,11 @@ def test_subset_recovers_exact_installed_face_offline(tmp_path, monkeypatch, rep
 
 
 def test_bundled_dejavu_bold_recovers_subset_for_delivery_plan_title(monkeypatch):
-    font_path = (
-        Path(__file__).parents[1]
-        / "app/assets/pdf-fonts/dejavu/DejaVuSans-Bold.ttf"
-    )
+    font_path = Path(__file__).parents[1] / "app/assets/pdf-fonts/dejavu/DejaVuSans-Bold.ttf"
     with pymupdf.open() as doc:
         page = doc.new_page()
         page.insert_font(fontname="Title", fontfile=str(font_path))
-        page.insert_text(
-            (60, 90), "Two-Month Delivery Plan", fontname="Title", fontsize=18
-        )
+        page.insert_text((60, 90), "Two-Month Delivery Plan", fontname="Title", fontsize=18)
         doc.subset_fonts()
         source = doc.tobytes()
     monkeypatch.delenv("PDF_FONT_DIRS", raising=False)
@@ -235,15 +228,15 @@ def test_metric_compatible_fallback_is_explicit_and_reported(tmp_path, monkeypat
     try:
         with pytest.raises(editor.PdfEditError, match="no exact installed face"):
             editor.replace_text(source, "TARGET", "UPDATE")
-        result = editor.replace_text(
-            source, "TARGET", "UPDATE", allow_metric_fallback=True
-        )
+        result = editor.replace_text(source, "TARGET", "UPDATE", allow_metric_fallback=True)
     finally:
         pdf_fonts.clear_font_cache()
     with pymupdf.open(stream=result.pdf_bytes, filetype="pdf") as pdf:
         assert result.count == 1
         assert "UPDATE" in pdf[0].get_text()
-        assert any("metric-compatible LiberationSans-Bold" in warning for warning in result.warnings)
+        assert any(
+            "metric-compatible LiberationSans-Bold" in warning for warning in result.warnings
+        )
 
 
 def test_bundled_metric_compatible_face_works_without_system_fonts(monkeypatch):
@@ -276,7 +269,9 @@ def test_bundled_metric_compatible_face_works_without_system_fonts(monkeypatch):
     with pymupdf.open(stream=result.pdf_bytes, filetype="pdf") as pdf:
         assert result.count == 1
         assert "UPDATE" in pdf[0].get_text()
-        assert any("metric-compatible LiberationSans-Bold" in warning for warning in result.warnings)
+        assert any(
+            "metric-compatible LiberationSans-Bold" in warning for warning in result.warnings
+        )
 
 
 @pytest.mark.parametrize(
@@ -309,7 +304,9 @@ def test_api_accepts_explicit_metric_fallback_and_returns_warning(tmp_path, monk
         with TestClient(app) as client:
             response = client.post(
                 "/api/edit/replace-text",
-                files={"file": ("arial.pdf", _unembedded_named_pdf("Arial-BoldMT"), "application/pdf")},
+                files={
+                    "file": ("arial.pdf", _unembedded_named_pdf("Arial-BoldMT"), "application/pdf")
+                },
                 data={
                     "rules": json.dumps(
                         [
@@ -364,12 +361,8 @@ def test_selected_span_resolves_same_named_embedded_fonts_by_metrics():
         page = doc.new_page(width=612, height=300)
         page.insert_font(fontname="First", fontbuffer=fixture_font(width_offset=0))
         page.insert_font(fontname="Second", fontbuffer=fixture_font(width_offset=60))
-        page.insert_text(
-            (60, 90), "Performance Improvement Plan", fontname="First", fontsize=12
-        )
-        page.insert_text(
-            (60, 140), "Quantization pipeline", fontname="Second", fontsize=12
-        )
+        page.insert_text((60, 90), "Performance Improvement Plan", fontname="First", fontsize=12)
+        page.insert_text((60, 140), "Quantization pipeline", fontname="Second", fontsize=12)
         original_word = page.search_for("Performance")[0]
         original_next = page.search_for("Improvement")[0]
         original_gap = original_next.x0 - original_word.x1
@@ -393,12 +386,8 @@ def test_indistinguishable_same_named_embedded_fonts_remain_rejected():
         page = doc.new_page(width=612, height=300)
         page.insert_font(fontname="First", fontbuffer=fixture_font(extra_chars="Ω"))
         page.insert_font(fontname="Second", fontbuffer=fixture_font(extra_chars="Ж"))
-        page.insert_text(
-            (60, 90), "Performance Improvement Plan", fontname="First", fontsize=12
-        )
-        page.insert_text(
-            (60, 140), "Quantization pipeline", fontname="Second", fontsize=12
-        )
+        page.insert_text((60, 90), "Performance Improvement Plan", fontname="First", fontsize=12)
+        page.insert_text((60, 140), "Quantization pipeline", fontname="Second", fontsize=12)
         source = doc.tobytes()
 
     with pytest.raises(editor.PdfEditError, match="selected run does not distinguish"):

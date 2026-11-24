@@ -51,9 +51,7 @@ def _bounded_summary_concurrency(value: str | None) -> int:
     return min(4, max(2, requested))
 
 
-SUMMARY_CONCURRENCY = _bounded_summary_concurrency(
-    os.getenv("DOCUMENT_SUMMARY_CONCURRENCY")
-)
+SUMMARY_CONCURRENCY = _bounded_summary_concurrency(os.getenv("DOCUMENT_SUMMARY_CONCURRENCY"))
 _summary_slot = CapacityLimiter(SUMMARY_CONCURRENCY)
 _queries = CapacityLimiter(2)
 WorkspaceSession = Annotated[str, Header(alias="X-Workspace-Session")]

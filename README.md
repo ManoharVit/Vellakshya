@@ -3,7 +3,6 @@
 [![CI/CD Pipeline](https://github.com/ManoharVit/Vellakshya/actions/workflows/ci-full.yml/badge.svg)](https://github.com/ManoharVit/Vellakshya/actions/workflows/ci-full.yml)
 [![Google Cloud Run](https://img.shields.io/badge/GCP_Cloud_Run-Deployed-4285F4?style=flat&logo=googlecloud&logoColor=white)](https://vellakshya-xb7gehmo6q-uc.a.run.app)
 [![Firebase Hosting](https://img.shields.io/badge/Firebase_Hosting-CDN_Active-FFCA28?style=flat&logo=firebase&logoColor=black)](https://vellakshya-gcp.web.app)
-[![Automated Tests](https://img.shields.io/badge/Tests-189_Pytest_%7C_91_E2E-brightgreen)](https://github.com/ManoharVit/Vellakshya/actions)
 [![Python Version](https://img.shields.io/badge/Python-3.12-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -15,6 +14,7 @@
 - Uploaded document content is not sent to OpenAI, Gemini, Ollama, or another model provider.
 - Requests that set `allow_external_ai=true` are rejected at the API boundary.
 - PDF Analysis abstains when the document does not contain clear supporting evidence.
+- Uploaded PDFs are limited to 25 pages per file.
 
 ---
 
@@ -70,7 +70,7 @@ flowchart TD
         RAG["Lexical Evidence Search & Page Citations"]
         ANALYTICS["Statistical Document Analytics & Readability Engine"]
         SUMMARIZER["Extractive Evidence Summary"]
-        TRANSLATE["Bilingual Translation Engine & Domain Glossaries"]
+        TRANSLATE["Offline Glossary & Bilingual View"]
         PII["Statutory Presidio & Regex Sanitizer"]
     end
 
@@ -119,13 +119,13 @@ flowchart TD
 * **Rotation & Margins:** Lossless rotation ($$0^\circ, 90^\circ, 180^\circ, 270^\circ$$) with coordinate re-projection; precise margin cropping and page dimension normalization.
 
 ### C. Annotations & Interactive Editing
-* **In-Browser Search & Replace:** Instant client-side text replacement without backend roundtrips, alongside server-side physical redaction.
+* **Search & Replace:** The app supports in-browser replacement where possible. Style-preserving edits use verified font metrics to adjust surrounding text on the same line when space and layout permit.
 * **Canvas Tools:** Insert dynamic text boxes, erase and whiteout sensitive content, overlay customizable text/image watermarks, apply automated Bates numbering, and generate headers/footers.
 
 ### D. Document Intelligence & Analysis
 * **Statistical Document Analytics:** Computes comprehensive document metrics, including reading time, word count, character density, and readability grades (Flesch-Kincaid Grade Level, Flesch Reading Ease, Gunning Fog Index), accompanied by n-gram frequency distributions.
 * **Extractive Evidence Summary:** Produces bounded summaries and evidence reports from sentences found directly in the active PDF, with page citations and readable coverage warnings.
-* **Bilingual Translation Engine:** Side-by-side bilingual split-view canvas with synchronous scrolling (`Sync Scroll`), domain glossaries (Legal, Financial, Technical, Medical), translation memory caching, and multi-format document ingestion (Markdown `.md`, Word `.docx`, CSV, plain text).
+* **Offline Language Tools:** Apply curated General, Legal, Financial, Medical, or Technical glossary entries and compare the source and result side by side. Telugu (`te`, తెలుగు) is available as a target. Unmatched text stays unchanged, and coverage reports the share of segments changed. Output is partial and can contain both languages.
 * **PDF Analysis Sidecar:** Deterministic document Q&A with page-level citations, interactive bounding-box highlights, prompt recommendation chips, and explicit abstention when evidence is unclear.
 
 ### E. Protection, Redaction & Cryptography
@@ -206,19 +206,21 @@ All primary endpoints provide intuitive top-level alias routes alongside `/api/`
 | **`/sample/invoice`** | `/api/sample/invoice` | `GET` | Instant synthetic sample invoice generator for preflight testing |
 | **`/docs`** | `/docs` | `GET` | Interactive OpenAPI / Swagger UI documentation |
 
+`GET /api/ai/translate/glossaries` lists the available target languages and glossary domains. The response identifies the operation as `offline_glossary` and reports `complete_translation: false`.
+
 ---
 
 ## 7. Local Quickstart
 
 ### Option A: Docker Compose (Full Stack)
-Boot the complete production-grade stack (FastAPI application, PostgreSQL 16 with `pgvector`, and Redis) with a single command:
+Start FastAPI and PostgreSQL 16 with `pgvector`. The `with-valkey` profile also starts the optional cache.
 
 ```bash
 docker compose up --build
 ```
 * **Web Workstation:** [http://localhost:8000](http://localhost:8000)
 * **PostgreSQL + pgvector:** `localhost:5432`
-* **Redis Cache:** `localhost:6379`
+* **Optional Valkey cache:** `localhost:6379` after running `docker compose --profile with-valkey up --build`
 
 ### Option B: Local Python Environment
 ```bash
@@ -250,13 +252,19 @@ The bundled font binaries and their license records are under `app/assets/pdf-fo
 Run the complete test suite locally across backend, frontend, accessibility, and static analysis:
 
 ```bash
-# Execute backend unit, security, and integration tests (189 tests)
-PYTHONPATH=. pytest tests/ -v
+# Activate the Python environment from the local quickstart
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+npm ci
+npx playwright install chromium
 
-# Execute Playwright E2E, a11y, and visual regression tests (91 tests)
+# Backend unit, security, and integration tests
+PYTHONPATH=. python -m pytest tests/ -v
+
+# Playwright E2E, accessibility, and visual regression tests
 npx playwright test
 
-# Execute Vitest client unit tests (4 tests)
+# Vitest client unit tests
 npm run test:unit
 
 # Run static code hygiene and strict type checking
@@ -269,18 +277,19 @@ mypy app/ai
 
 ## 9. Google Cloud Platform Deployment & CI/CD
 
-Vellakshya utilizes an automated GitHub Actions deployment pipeline ([deploy-cloud-run.yml](.github/workflows/deploy-cloud-run.yml)) that triggers on pushes to `main`:
+The [deployment workflow](.github/workflows/deploy-cloud-run.yml) runs on pushes to `main` and supports manual dispatch. It authenticates with Google Cloud through GitHub OIDC and Workload Identity Federation, then verifies access to Cloud Run and Firebase Hosting.
 
 ```mermaid
 flowchart LR
-    PUSH["Git Push to main"] --> CI["Code Hygiene & Test Suite"]
-    CI --> BUILD["Cloud Build Container Image"]
-    BUILD --> RUN["Deploy to Google Cloud Run (Managed)"]
-    RUN --> CDN["Firebase Global CDN Ingress"]
+    START["Push to main or manual dispatch"] --> VERIFY["Verify Cloud Run and Firebase access"]
+    VERIFY --> GATE{"Deployment enabled for this run?"}
+    GATE -->|Yes| RUN["Build and deploy to Cloud Run"]
+    RUN --> CDN["Deploy Firebase Hosting"]
+    GATE -->|No| DONE["Record access verification"]
 ```
 
-* **Continuous Integration (`ci-full.yml`):** Runs Ruff linter and formatter checks, Mypy strict type checking on `app/ai`, 189 Pytest backend tests against a live PostgreSQL 16 + pgvector container, 4 Vitest unit tests, and 91 Playwright E2E browser tests.
-* **Continuous Delivery (`deploy-cloud-run.yml`):** Builds the production container image via Google Cloud Build and deploys directly to Google Cloud Run with scale-to-zero autoscaling, 1 GiB RAM, and 1 vCPU allocation.
+* **Continuous integration (`ci-full.yml`):** Runs Ruff, Mypy, backend pytest with PostgreSQL and `pgvector`, Vitest, and Playwright in a separate workflow.
+* **Production deployment:** Set the repository variable `GCP_DEPLOY_ENABLED` to `true`. For a manual run on `main`, also set `verify_only` to `false`. The workflow deploys the `vellakshya` Cloud Run service in `us-central1`, followed by Firebase Hosting for `vellakshya-gcp`. Confirm that both deploy steps succeeded, then check `/api/health` on the hosted site.
 
 ---
 

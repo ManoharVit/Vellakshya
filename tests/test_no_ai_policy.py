@@ -78,7 +78,7 @@ def test_offline_glossary_makes_no_network_requests(monkeypatch) -> None:
 
     result = execute_document_translation(
         TranslationRequest(
-            selected_text="Annual Compliance Report\nUnmatched తెలుగు text.",
+            selected_text="Annual Compliance Report\nUse page 2. ZX-842.\n\nUnmatched తెలుగు text.",
             source_language="en",
             target_language="te",
             domain="general",
@@ -87,8 +87,9 @@ def test_offline_glossary_makes_no_network_requests(monkeypatch) -> None:
     )
 
     assert "వార్షిక అనుగుణత నివేదిక" in result.translated_text
+    assert "2వ పేజీ చూడండి. ZX-842." in result.translated_text
     assert result.complete_translation is False
-    assert result.coverage_percent == 50.0
+    assert result.coverage_percent == 66.67
 
 
 @pytest.mark.parametrize(

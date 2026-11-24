@@ -443,7 +443,11 @@ class OriginalFonts:
 
         if resolved is None and not candidates:
             builtin = next(
-                (alias for alias, canonical in fitz.Base14_fontdict.items() if _name(canonical) == key),
+                (
+                    alias
+                    for alias, canonical in fitz.Base14_fontdict.items()
+                    if _name(canonical) == key
+                ),
                 None,
             )
             if builtin:

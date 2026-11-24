@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 
 import docx
+import fitz
 import pytest
 from fastapi.testclient import TestClient
 
@@ -184,6 +185,71 @@ def test_offline_deterministic_translation_glossary():
         domain="financial",
     )
     assert "balance general" in translated_fin.lower()
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("hi", "पृष्ठ 2 देखें. परीक्षण कॉल सफल है. ZX-842."),
+        ("te", "2వ పేజీ చూడండి. పరీక్ష కాల్ విజయవంతమైంది. ZX-842."),
+    ],
+)
+def test_offline_glossary_localizes_inline_checklist_phrases(target, expected):
+    text, terms = translate_segment_deterministic(
+        "Use page 2. A test\u00a0call works. ZX-842.", target
+    )
+    assert text == expected
+    assert terms == ["use page 2", "a test call works"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "A fİnal review",
+        "Check ſcreen share",
+        "Use page 2 – 4.",
+        "Use page 2-4.",
+        "Use page 2 / 3.",
+        "Use page 2.5.",
+        "Use page 2, 3.",
+        "Minutes",
+        "Two minutes remain. ZX-842.",
+    ],
+)
+def test_offline_glossary_preserves_unicode_lookalikes_and_ambiguous_text(source):
+    assert translate_segment_deterministic(source, "hi") == (source, [])
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("hi", "15 मिनट. बैठक का कार्यवृत्त."),
+        ("te", "15 నిమిషాలు. సమావేశపు కార్యవివరాలు."),
+    ],
+)
+def test_offline_glossary_distinguishes_duration_and_meeting_records(target, expected):
+    assert translate_segment_deterministic("15 minutes. Meeting minutes.", target) == (
+        expected,
+        ["15 minutes", "meeting minutes"],
+    )
+
+
+def test_pdf_upload_glossary_applies_phrases_inside_sentences(client):
+    with fitz.open() as document:
+        page = document.new_page()
+        page.insert_text((40, 60), "Use page 2. A test call works.")
+        pdf = document.tobytes()
+
+    response = client.post(
+        "/api/ai/translate/file",
+        files={"file": ("checklist.pdf", pdf, "application/pdf")},
+        data={"source_language": "en", "target_language": "hi"},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["translated_text"] == "पृष्ठ 2 देखें. परीक्षण कॉल सफल है."
+    assert result["changed_segments"] == 1
+    assert result["complete_translation"] is False
 
 
 def test_telugu_offline_glossary_reports_partial_coverage():

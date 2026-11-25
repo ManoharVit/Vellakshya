@@ -33,7 +33,7 @@
     "google-cloud"
   ],
   "author": "Giri Manohar Vemula <https://www.linkedin.com/in/manoharv511>",
-  "license": "ISC",
+  "license": "Apache-2.0",
   "bugs": {
     "url": "https://github.com/ManoharVit/Vellakshya/issues"
   },

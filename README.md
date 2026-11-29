@@ -1,300 +1,239 @@
-# Vellakshya: Enterprise Document Workstation & PDF Analysis System (v2.0)
+# Vellakshya PDF Workstation
 
-[![CI/CD Pipeline](https://github.com/ManoharVit/Vellakshya/actions/workflows/ci-full.yml/badge.svg)](https://github.com/ManoharVit/Vellakshya/actions/workflows/ci-full.yml)
-[![Google Cloud Run](https://img.shields.io/badge/GCP_Cloud_Run-Deployed-4285F4?style=flat&logo=googlecloud&logoColor=white)](https://vellakshya-xb7gehmo6q-uc.a.run.app)
-[![Firebase Hosting](https://img.shields.io/badge/Firebase_Hosting-CDN_Active-FFCA28?style=flat&logo=firebase&logoColor=black)](https://vellakshya-gcp.web.app)
-[![Python Version](https://img.shields.io/badge/Python-3.12-blue)](pyproject.toml)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[Vellakshya production app](https://vellakshya-gcp.web.app)
 
-> **Executive Overview:** Vellakshya is an enterprise-grade, privacy-first PDF workstation. It combines local canvas manipulation and client-side offline text editing with deterministic PDF analysis, extractive summaries, cited evidence search, destructive multi-pass PII sanitization, and cryptographic audit manifests.
+Vellakshya is a browser-based workstation for editing, organizing, converting, and reviewing PDFs. It brings page previews, text editing, document protection, and export into one workspace. Its PDF Analysis panel answers questions from the active document, cites source pages, and builds extractive reports.
 
-### No-AI runtime guarantee
+## Getting started
 
-- Document summarization and Q&A use deterministic extraction, lexical ranking, local hash vectors, and source-backed sentence selection.
-- Uploaded document content is not sent to OpenAI, Gemini, Ollama, or another model provider.
-- Requests that set `allow_external_ai=true` are rejected at the API boundary.
-- PDF Analysis abstains when the document does not contain clear supporting evidence.
-- Uploaded PDFs are limited to 25 pages per file.
+1. Open a PDF or load a synthetic sample invoice first. Each uploaded PDF can contain up to **25 pages**. For a longer document, split it into smaller PDFs before uploading.
+2. Use the page rail to select a page. Choose an editing, organization, conversion, or protection tool from the sidebar and review its output in the preview.
+3. Open **PDF Analysis** to ask about the current PDF or summarize a page range. Questions become available after indexing, while the default summary may still be processing. Check the cited passage before relying on an answer.
+4. Open **Offline Language Tools** to apply a curated glossary and compare source and result side by side. Export the document when you finish editing.
 
----
+### How document processing works
 
-## Live Deployments & Access Points
+Supported browser operations can use the PDF already loaded into the workspace. Server-backed tools send the necessary PDF or text to the Vellakshya API. On the hosted app, that API runs on Google Cloud Run. A local installation can run the same server on your machine.
 
-| Channel | Address | Purpose |
-| :--- | :--- | :--- |
-| **Primary Web Application (Google CDN)** | [https://vellakshya-gcp.web.app](https://vellakshya-gcp.web.app) | Production web application via Firebase global edge CDN |
-| **Secondary Clean URL** | [https://vellakshya-gcp.firebaseapp.com](https://vellakshya-gcp.firebaseapp.com) | High-availability global failover URL |
-| **Instant Short Vanity Link** | [https://is.gd/vellakshya](https://is.gd/vellakshya) | Direct vanity redirect to production |
-| **Alternative Short Vanity Link** | [https://v.gd/vellakshya](https://v.gd/vellakshya) | Secondary clean vanity redirect |
-| **Direct Cloud Run Origin** | [https://vellakshya-xb7gehmo6q-uc.a.run.app](https://vellakshya-xb7gehmo6q-uc.a.run.app) | Direct Google Cloud Run microservice endpoint |
-| **Interactive API Documentation** | [https://vellakshya-xb7gehmo6q-uc.a.run.app/docs](https://vellakshya-xb7gehmo6q-uc.a.run.app/docs) | Interactive OpenAPI / Swagger interface |
+Document analysis, summarization, and glossary matching use deterministic code in the application. They do not use OpenAI, Gemini, Ollama, or any other model provider. API requests that opt in to external AI with `allow_external_ai=true` are rejected. The glossary’s **Offline** label describes its rules and resources. In the hosted app, the glossary request still goes to the Vellakshya server.
 
----
+The PDF Analysis workspace uses an opaque session identifier to scope uploaded documents, prepared evidence, and cached answers. The workspace upload endpoint also enforces a **30 MiB** file limit. The analysis worker clears its stored PDF bytes after preparing the evidence. Workspace records have a one-hour expiry and can also be deleted through the workspace API. These retention details apply to PDF Analysis, while versioned documents have a separate storage path.
 
-## Author & Engineering Attribution
+## Platform capabilities
 
-* **Lead Architect & Developer:** Giri Manohar Vemula
-* **LinkedIn Profile:** [https://www.linkedin.com/in/manoharv511](https://www.linkedin.com/in/manoharv511)
-* **GitHub Profile:** [https://github.com/ManoharVit](https://github.com/ManoharVit)
+### Convert and export
 
----
+- **PDF to HTML.** Fixed layout uses PDF coordinates to reproduce the source page. Semantic mode reconstructs headings, paragraphs, and lists into a reflowable HTML layout. Choose fixed layout for positioning and semantic mode when reading flow matters more than page coordinates.
+- **PDF to Word.** The DOCX converter supports reconstruction with `pdf2docx` and an optional Pandoc path when available. Tables, columns, and complex page layouts can require review after conversion.
+- **Markdown and images.** Extract Markdown with the available conversion engine, or export page images in a ZIP archive. The app can also assemble images into a PDF.
 
-## 1. System Architecture
+### Organize and edit
 
-Vellakshya is engineered for high-consequence enterprise document workflows requiring mathematical spatial precision, uncompromised tenant boundary isolation, and real-time interactive collaboration.
+- **Page organization.** Merge PDFs, split by page range, extract or delete selected pages, reorder pages, rotate in 90° increments, and crop page margins.
+- **Find & Replace.** The browser can perform supported replacements. Precise style-preserving edits use the server’s font resolver. They can move following text on the same line to account for the replacement’s width when the surrounding layout allows.
+- **Text and annotations.** Insert text boxes, add text or image watermarks, generate page or Bates numbers, add headers and footers, and highlight keywords. Use the removal tool intended for the material when preparing a confidential export.
+
+### Analyze and apply glossaries
+
+- **PDF Analysis.** Ask questions about the active PDF, follow page citations, and ask for reports over specific pages. Answers are assembled from source evidence. The panel abstains when it cannot find sufficient support.
+- **Extractive reports.** Choose a depth or page range to review cited findings and page coverage. Reports can identify pages with insufficient readable text. Local Tesseract OCR can recover evidence from some scanned pages when the language data is installed.
+- **Document analytics.** Inspect page, word, character, sentence, and paragraph counts. The app estimates reading time at 225 words per minute, reports common keywords and two- and three-word phrases, and calculates Flesch Reading Ease and Flesch–Kincaid Grade Level.
+- **Offline glossary.** Apply curated General, Legal, Financial, Medical, or Technical terminology to the full document or custom text. The bilingual view supports synchronized scrolling. Hindi and Telugu include phrase rules for common checklist language and page references. Unmatched text is retained. Coverage is the percentage of segments changed, and the API reports `complete_translation: false`.
+
+### Protect, sign, and collaborate
+
+- **Redaction and sanitization.** Apply physical redactions to selected regions or to reviewed PII detections. The PII workflow uses local patterns for identifiers including PAN, Aadhaar, passport and voter IDs, vehicle registrations, email addresses, phone numbers, SSNs, and card numbers. The application removes PDF text, image pixels, and graphics in approved regions and performs additional scrubbing. Review the output before sharing it, particularly with scanned or unusual PDFs.
+- **Encryption and forms.** Apply AES-256 PDF password protection and selected permission flags. Inspect and fill supported PDF form fields, inspect document metadata, or remove metadata.
+- **PDF signature badges.** The signature panel stamps a visible badge and embeds a SHA-256 content digest for the app’s verification tool. Versioned document integrity uses a separate Ed25519 manifest.
+- **Version history and auditing.** The versioned API stores document versions, records operations, and verifies stored content against hashes and signed manifests. It also supports sharing, threaded comments, and audit history. The workspace exposes undo and redo for supported edits.
+- **Collaboration.** WebSocket rooms provide presence and editing-related events. The collaboration endpoint requires an authentication token in production.
+
+## System architecture
+
+The production app serves its static workspace through Firebase Hosting. Hosting rewrites send API requests to the `vellakshya` Cloud Run service in `us-central1`. The browser connects to that service directly for collaboration WebSockets. A local Uvicorn server serves both the workspace and the API.
 
 ```mermaid
 flowchart TD
-    subgraph Client_Workspace["Client Workspace Layer (Browser)"]
-        UI["Modern UI Design System (WCAG 2.2 AA)"]
-        PDFJS["PDF.js & Custom HTML Canvas Layer"]
-        OFFLINE["Offline In-Browser Replacement Engine (@cantoo/pdf-lib)"]
-        COLLAB_CLIENT["WebSocket Collaboration Client"]
-    end
+    Browser["Browser workspace<br/>PDF.js preview, editor, page rail"]
+    Local["In-browser operations<br/>pdf-lib where supported"]
+    Hosting["Firebase Hosting<br/>Static assets and request rewrites"]
+    API["FastAPI on Cloud Run<br/>Upload checks and API routes"]
+    PDF["PDF services<br/>PyMuPDF, conversion, editing, OCR"]
+    Analysis["PDF Analysis workers<br/>Prepare evidence, answer, summarize"]
+    Glossary["Glossary and document analytics<br/>Deterministic rules"]
+    Jobs["Asynchronous conversion jobs<br/>Queue and subprocess workers"]
+    Data["SQLAlchemy<br/>SQLite default or configured PostgreSQL"]
+    Objects["File-backed document versions<br/>SHA-256 and signed manifests"]
 
-    subgraph API_Gateway["Application & Gateway Layer (FastAPI)"]
-        GATEWAY["Asynchronous FastAPI Router (/api & Short Aliases)"]
-        AUTH["Zero-Trust Auth & Org-Scoped Tenant Gate"]
-        AUDIT["Immutable Audit Chain & Checkpoint Engine"]
-        RATE["Sliding Window Rate Limiter"]
-    end
-
-    subgraph Worker_Pool["Document Processing & Sandbox Layer"]
-        PROCESS_POOL["PyMuPDF Isolated Process Pool (C-Extension Sandbox)"]
-        CONVERT["Dual-Lane Layout Engine (Fixed & Semantic HTML)"]
-        DOCX_ENG["High-Fidelity Word (.docx) Engine"]
-        OCR_ENG["Tesseract / Surya OCR Engine"]
-    end
-
-    subgraph Intelligence_Subsystem["Deterministic Document Analysis Layer"]
-        RAG["Lexical Evidence Search & Page Citations"]
-        ANALYTICS["Statistical Document Analytics & Readability Engine"]
-        SUMMARIZER["Extractive Evidence Summary"]
-        TRANSLATE["Offline Glossary & Bilingual View"]
-        PII["Statutory Presidio & Regex Sanitizer"]
-    end
-
-    subgraph Storage_Tier["Data & Cache Persistence Tier"]
-        PG["PostgreSQL 16 Document Metadata & Evidence Index"]
-        REDIS["Redis / Valkey Session Cache"]
-    end
-
-    UI --> GATEWAY
-    OFFLINE -.-> UI
-    COLLAB_CLIENT <--> GATEWAY
-    GATEWAY --> AUTH
-    AUTH --> PROCESS_POOL
-    AUTH --> RAG
-    AUTH --> ANALYTICS
-    AUTH --> SUMMARIZER
-    AUTH --> TRANSLATE
-    AUTH --> PII
-    PROCESS_POOL --> CONVERT
-    PROCESS_POOL --> DOCX_ENG
-    PROCESS_POOL --> OCR_ENG
-    RAG --> PG
-    GATEWAY --> REDIS
-    AUDIT --> PG
+    Browser --> Local
+    Browser --> Hosting
+    Hosting --> API
+    Browser -->|Collaboration WebSocket| API
+    API --> PDF
+    API --> Analysis
+    API --> Glossary
+    API --> Jobs
+    Jobs --> PDF
+    Analysis --> Data
+    API --> Data
+    API --> Objects
 ```
 
-### Core Architecture Decisions
-1. **Server-Side Coordinate Citations ([ADR 0003](docs/adr/0003-citations-by-chunk-id.md)):** Citations are resolved from verified PDF text spans and physical page coordinates. Generated or unverified coordinates are never accepted.
-2. **Deterministic Evidence Ranking:** Combines BM25-style lexical scoring with local deterministic hash-vector similarity using reciprocal rank fusion ($$k=60$$):
-   $$RRF(d) = \sum_{m \in M} \frac{1}{60 + \text{rank}_m(d)}$$
-3. **Local-First Statutory PII Scrubbing ([ADR 0004](docs/adr/0004-local-first-pii-detection.md)):** Preserves air-gapped security for sensitive identifiers. Scans for Indian statutory IDs (`IN_PAN`, `IN_AADHAAR`, `IN_PASSPORT`, `IN_VOTER`, `IN_VEHICLE_REGISTRATION`) and international identifiers (`EMAIL`, `PHONE`, `SSN`, `CREDIT_CARD`) entirely in local memory before any external transmission.
-4. **Isolated Process Pool for Native Operations ([ADR 0006](docs/adr/0006-pdf-work-in-process-pool.md)):** Executes compute-heavy PyMuPDF operations inside an isolated worker pool, keeping the async event loop free of blocking C-extension calls.
-5. **In-Browser Zero-Backend Text Replacement ([ADR 0007](docs/adr/0007-pymupdf-licensing-and-engine-abstraction.md)):** Uses `@cantoo/pdf-lib` to execute precise text modifications and replacements directly in the client browser when network connectivity is degraded or backend services are unavailable.
+### Browser and PDF processing
 
----
+The workspace uses bundled JavaScript, PDF.js, and a PDF rendering worker to display pages. The page rail, preview, tool forms, and analysis drawer share the active document. Document controls, collapsible sidebar sections, search, dark and light themes, visible focus indicators, and keyboard navigation are covered by the UI and accessibility test suite. Toggle the sidebar with `Ctrl+B` / `Cmd+B` or `Ctrl+\` / `Cmd+\`. Interface fonts are served with the app.
 
-## 2. Platform Capabilities
+[FastAPI routes](app/main.py) handle uploads and dispatch conversion, editing, organization, and protection operations. [Queue-backed HTML and image exports](app/services/queue.py) can run in [bounded subprocesses](app/services/sandbox.py) with timeout and resource controls. Native PDF processing also runs in worker processes for the PDF Analysis workflow.
 
-### A. Core Engine & Conversions
-* **PDF to Fixed & Semantic HTML:** Generates exact pixel-perfect coordinate layouts or responsive, semantic, tag-aware HTML adhering to modern accessibility guidelines.
-* **PDF to Word (.docx):** Dual-lane conversion pipeline that reconstructs complex tables, multi-column typography, baselines, and headers.
-* **Structured Markdown & Images:** Extracts clean Markdown tables and paragraphs via PyMuPDF4LLM; archives high-resolution page rasters into ZIP containers.
+### Evidence preparation and search
 
-### B. Page Organization & Geometry
-* **Visual Page Arrangement:** Merge multiple documents, split by custom page intervals, extract selected sheets, or delete unwanted pages.
-* **Rotation & Margins:** Lossless rotation ($$0^\circ, 90^\circ, 180^\circ, 270^\circ$$) with coordinate re-projection; precise margin cropping and page dimension normalization.
+1. [The workspace API](app/ai/workspace_documents.py) accepts the active PDF and returns a status that the browser polls. The index worker extracts text and, where possible, runs local OCR on textless pages.
+2. [Evidence preparation](app/ai/prepared_pdf.py) checks extracted passages against their source, removes repeated margin boilerplate, and builds searchable contexts with page attribution. It stores token counts and deterministic hash vectors. No embedding model is downloaded or run.
+3. For questions, the prepared-document path combines BM25-style lexical ranking and hash-vector ranking through reciprocal rank fusion with `k = 60`. It also looks for supporting sentences and checks selected evidence before returning quotes with page numbers.
+4. The summary worker builds the default extractive report independently of indexing, so questions can become available first. Summary concurrency defaults to three workers per application process and is bounded to two through four using `DOCUMENT_SUMMARY_CONCURRENCY`. [Stage telemetry](app/ai/telemetry.py) records timings for extraction, vector creation, retrieval, response assembly, and verification.
 
-### C. Annotations & Interactive Editing
-* **Search & Replace:** The app supports in-browser replacement where possible. Style-preserving edits use verified font metrics to adjust surrounding text on the same line when space and layout permit.
-* **Canvas Tools:** Insert dynamic text boxes, erase and whiteout sensitive content, overlay customizable text/image watermarks, apply automated Bates numbering, and generate headers/footers.
+### Persistence and integrity
 
-### D. Document Intelligence & Analysis
-* **Statistical Document Analytics:** Computes comprehensive document metrics, including reading time, word count, character density, and readability grades (Flesch-Kincaid Grade Level, Flesch Reading Ease, Gunning Fog Index), accompanied by n-gram frequency distributions.
-* **Extractive Evidence Summary:** Produces bounded summaries and evidence reports from sentences found directly in the active PDF, with page citations and readable coverage warnings.
-* **Offline Language Tools:** Apply curated General, Legal, Financial, Medical, or Technical glossary entries and compare the source and result side by side. Telugu (`te`, తెలుగు) is available as a target. Unmatched text stays unchanged, and coverage reports the share of segments changed. Output is partial and can contain both languages.
-* **PDF Analysis Sidecar:** Deterministic document Q&A with page-level citations, interactive bounding-box highlights, prompt recommendation chips, and explicit abstention when evidence is unclear.
+[SQLAlchemy](app/models/db.py) uses a file-backed SQLite database by default. Set `DATABASE_URL` to use PostgreSQL, including a shared database for deployments that need workspace state across instances. The development Compose stack and backend CI use PostgreSQL with the `pgvector` extension available. The prepared PDF workspace stores its evidence and deterministic vectors with the document record.
 
-### E. Protection, Redaction & Cryptography
-* **Destructive 4-Tier Redaction:** Completely purges underlying text tokens, vector paths, raster pixel data, and structural object streams.
-* **Digital Signatures & Verification:** PKI-based X.509 cryptographic signing and verification with visual signature badge rendering.
-* **Password Encryption:** Strong AES-256 encryption with customizable permissions for printing, extraction, and editing.
+The conversion queue uses Valkey or Redis when configured and reachable, and otherwise falls back to in-process Fakeredis. [Versioned document bytes](app/services/storage.py) are stored separately from relational metadata in a file-backed object store. Version manifests use Ed25519 signatures; audit events use a hash chain; time-limited storage links use HMAC-SHA256. See [the signing implementation](app/services/signatures.py) and [versioned document service](app/services/document_service.py).
 
-### F. Governance, Collaboration & Auditing
-* **Immutable Audit Manifests:** Generates cryptographic HMAC-SHA256 signature chains tracking all document modifications and verified against checkpoint records.
-* **Version History:** Multi-revision rollback capabilities with visual diff inspections.
-* **Real-Time Collaboration:** Multi-peer WebSocket presence sync, collaborative cursors, threaded annotations, and resolution tracking.
-* **Adversarial Sandbox Defense:** Built-in safeguards against polyglot files, zip bombs, and runaway memory expansion attacks.
+### Offline PDF font resolution
 
----
+Style-preserving replacement first checks the selected text run and its embedded font. If it needs an installed face, it searches administrator-configured `PDF_FONT_DIRS`, [bundled fonts](app/assets/pdf-fonts/), and platform font directories, in that order. It verifies glyph coverage and checks face identity before editing. Fonts are resolved without request-time downloads. Malformed, ambiguous, unsupported, or oversized fonts can cause the edit to be rejected.
 
-## 3. UI/UX Architecture & Usability Standards
+The bundled families include DejaVu 2.37, Liberation 2.1.5, Carlito 20220224, and Caladea 20200211, with their own license records. The [production container](Dockerfile) also installs Noto, Open Sans, and Roboto for broader coverage.
 
-Vellakshya adheres to enterprise usability principles, accessible component design, and WCAG 2.2 Level AA guidelines:
+Exact style preservation is the default. The separate metric-compatible fallback is off by default and reports a warning when used.
 
-```mermaid
-flowchart LR
-    A["Header Controls"] --> B["Sidebar Navigation"]
-    B --> C["Workspace Config Panel"]
-    C --> D["Interactive Canvas & Previews"]
-    D --> E["Collapsible Intelligence Drawers"]
-```
+| Requested family | Approved compatible family |
+| --- | --- |
+| Arial | Liberation Sans |
+| Times New Roman | Liberation Serif |
+| Courier New | Liberation Mono |
+| Calibri | Carlito |
+| Cambria | Caladea |
 
-* **Responsive Collapsible Sidebar:** Toggle the navigation sidebar via `#btnToggleSidebar`, fast collapse `#btnCollapseSidebar`, workspace restore button `#btnRestoreSidebar`, or keyboard shortcuts (`Ctrl+B` / `Cmd+B` and `Ctrl+\` / `Cmd+\`).
-* **Section Dropdown Accordions:** All $$7$$ sidebar sections operate as keyboard-navigable accordions with animated $$-90^\circ$$ chevron rotation and search auto-expansion.
-* **Theme System:** Semantic CSS tokens (`--surface`, `--bg-hover`, `--border-color`, `--selected-bg`, `--text-accent`) powering high-contrast Dark and Light modes with separated theme switchers and dropdown menus.
-* **WCAG 2.2 Level AA Compliance:** Full keyboard operability (`Tab`, `Enter`, `Space`, arrows), high-contrast `:focus-visible` rings ($$2\text{px}$$ solid `#38bdf8`), and zero third-party font network requests via self-hosted WOFF2 typography.
+## API reference
 
----
+The FastAPI server exposes interactive OpenAPI documentation at `/docs`. The following routes are relative to the app or the local development server.
 
-## 4. Automated Evaluation & Quality Benchmarks
+| Method | Route | Short alias | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/health` | `/health` | Check the application response and version |
+| `GET` | `/api/sample/invoice` | `/sample/invoice` | Download a synthetic sample PDF |
+| `POST` | `/api/convert/html` | `/convert` | Convert to fixed or semantic HTML |
+| `POST` | `/api/convert/docx` | `/docx` | Convert to Word |
+| `POST` | `/api/convert/markdown` | `/markdown` | Extract Markdown |
+| `POST` | `/api/convert/images` | `/images` | Export page images as a ZIP archive |
+| `POST` | `/api/edit/replace-text` | | Replace PDF text and select style options |
+| `POST` | `/api/ai/workspace-documents` | | Submit a PDF for background preparation (`202 Accepted`) |
+| `GET` | `/api/ai/workspace-documents/{doc_id}` | | Read the preparation status |
+| `POST` | `/api/ai/workspace-documents/{doc_id}/ask` | | Ask a source-backed question |
+| `POST` | `/api/ai/workspace-documents/{doc_id}/report` | | Request an extractive report |
+| `POST` | `/api/ai/workspace-documents/{doc_id}/retry` | | Retry failed preparation |
+| `DELETE` | `/api/ai/workspace-documents/{doc_id}` | | Remove the workspace document |
+| `POST` | `/api/ai/analytics/file` | | Compute document metrics from an upload |
+| `GET` | `/api/ai/translate/glossaries` | | List available glossary targets and domains |
+| `POST` | `/api/ai/translate` | | Apply a glossary to text |
+| `POST` | `/api/ai/translate/file` | | Apply a glossary to an uploaded document |
 
-Vellakshya incorporates an automated evaluation harness ([tests/evals/test_deterministic_evals.py](tests/evals/test_deterministic_evals.py)) executed on pull requests to enforce strict quality gates:
+Workspace request headers include `X-Workspace-Session`. Glossary responses identify the operation as `offline_glossary` and return changed and unchanged segment counts.
 
-| Benchmark Metric | Measured Result | Production Target | Quality Gate | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **Retrieval Hit Rate@3 (Golden Corpus)** | **$$96.0\%$$** (25 questions) | $$\ge 80.0\%$$ | CI Blocker | **PASS** |
-| **Retrieval Latency (p95)** | **$$1.37\text{ ms}$$** | $$< 150\text{ ms}$$ | CI Blocker | **PASS** |
-| **Local Statutory PII Recall** | **$$100.0\%$$** (10 test documents) | $$\ge 90.0\%$$ | CI Blocker | **PASS** |
-| **Destructive Redaction Multi-Pass Scrubbing** | **$$100\%$$ (4-tier verified)** | 0 residual text bytes | CI Blocker | **PASS** |
-| **Coordinate Rotation Invariance** | **$$100\%$$ ($$0^\circ, 90^\circ, 180^\circ, 270^\circ$$)** | Exact bounding alignment | CI Blocker | **PASS** |
-| **Prompt Injection XML Boundary Defense** | **$$100\%$$ (Verified)** | Complete data isolation | CI Blocker | **PASS** |
+## Local development
 
----
+Start from the root of a Vellakshya checkout. The project declares Python 3.12 through 3.14. Python 3.12 matches the container and CI. Node.js 20 matches frontend CI.
 
-## 5. Architectural Decision Records (ADRs)
-
-The ADR directory preserves historical design decisions. The current product policy disables model inference and external document-processing providers; where an older ADR discusses model or vector-provider options, the no-AI runtime guarantee above takes precedence.
-
-Detailed trade-offs and rationale are maintained in [`docs/adr/`](docs/adr/):
-
-* **[ADR 0001: Hybrid Search with RRF Over Pure Vector Search](docs/adr/0001-hybrid-search-over-pure-vector.md)** — Combines semantic recall with exact keyword precision ($$96.0\%$$ Hit Rate@3).
-* **[ADR 0002: PostgreSQL + pgvector Over Dedicated Vector Databases](docs/adr/0002-postgresql-pgvector-vs-specialized-vector-dbs.md)** — Unifies metadata transactions with vector indexing.
-* **[ADR 0003: Server-Side Citations by Chunk ID](docs/adr/0003-citations-by-chunk-id.md)** — Eliminates spatial coordinate hallucination by mapping server IDs.
-* **[ADR 0004: Local-First Statutory PII Detection](docs/adr/0004-local-first-pii-detection.md)** — Enforces privacy boundaries without transmitting raw PII externally.
-* **[ADR 0005: Pinned Embedding Model with Generation Fallback](docs/adr/0005-one-embedding-model-with-generation-only-fallback.md)** — Prevents vector space divergence on provider failover.
-* **[ADR 0006: PyMuPDF Isolated Process Pool](docs/adr/0006-pdf-work-in-process-pool.md)** — Isolates C-extension processing from the FastAPI event loop.
-* **[ADR 0007: Dual-Engine Client-Side Fallback](docs/adr/0007-pymupdf-licensing-and-engine-abstraction.md)** — Provides in-browser offline text manipulation via `@cantoo/pdf-lib`.
-* **[ADR 0008: CRDT Collaboration & Yjs Presence Sync](docs/adr/0008-crdt-collaboration-and-yjs-sync.md)** — Conflict-free multi-user document synchronization.
-
----
-
-## 6. Short & Canonical API Routes
-
-All primary endpoints provide intuitive top-level alias routes alongside `/api/` paths:
-
-| Route Alias | Canonical Route | HTTP Method | Description |
-| :--- | :--- | :--- | :--- |
-| **`/health`** | `/api/health` | `GET` | Service readiness probe (`{"status":"healthy","version":"2.0.0"}`) |
-| **`/convert`** | `/api/convert/html` | `POST` | PDF to high-fidelity fixed or semantic responsive HTML |
-| **`/docx`** | `/api/convert/docx` | `POST` | High-fidelity Microsoft Word (.docx) conversion |
-| **`/markdown`** | `/api/convert/markdown` | `POST` | Structured Markdown extraction via PyMuPDF4LLM |
-| **`/images`** | `/api/convert/images` | `POST` | Multi-page high-resolution PNG extraction in ZIP format |
-| **`/sample/invoice`** | `/api/sample/invoice` | `GET` | Instant synthetic sample invoice generator for preflight testing |
-| **`/docs`** | `/docs` | `GET` | Interactive OpenAPI / Swagger UI documentation |
-
-`GET /api/ai/translate/glossaries` lists the available target languages and glossary domains. The response identifies the operation as `offline_glossary` and reports `complete_translation: false`.
-
----
-
-## 7. Local Quickstart
-
-### Option A: Docker Compose (Full Stack)
-Start FastAPI and PostgreSQL 16 with `pgvector`. The `with-valkey` profile also starts the optional cache.
+### Docker Compose
 
 ```bash
 docker compose up --build
 ```
-* **Web Workstation:** [http://localhost:8000](http://localhost:8000)
-* **PostgreSQL + pgvector:** `localhost:5432`
-* **Optional Valkey cache:** `localhost:6379` after running `docker compose --profile with-valkey up --build`
 
-### Option B: Local Python Environment
+The workstation listens on `localhost:8000`. PostgreSQL with `pgvector` is exposed on `localhost:5432`. To also start Valkey on `localhost:6379`, run `docker compose --profile with-valkey up --build`. The container includes Tesseract and its English language data.
+
+### Python virtual environment
+
 ```bash
-# 1. Clone repository
-git clone https://github.com/ManoharVit/Vellakshya.git
-cd Vellakshya
-
-# 2. Configure virtual environment
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
-
-# 3. Install dependencies
-pip install -r requirements-dev.txt
-
-# 4. Start local development server
-PYTHONPATH=. uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+python -m pip install -r requirements-dev.txt
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-### Offline PDF font resolution
+Open `localhost:8000`. The server starts with SQLite unless `DATABASE_URL` is set. For local OCR, install Tesseract and the language data your PDFs need. Set `DOCUMENT_OCR_LANGUAGES` to select installed language packs and `VELLAKSHYA_SUMMARY_TESSDATA` if a custom Tesseract data directory is required.
 
-Style-preserving text replacement never downloads fonts at request time. It searches, in order: administrator-provided `.ttf`/`.otf` directories from `PDF_FONT_DIRS`, the bundled DejaVu 2.37, Liberation 2.1.5, Carlito 20220224, and Caladea 20200211 families, and platform font directories. Exact PostScript/full-face matches are required by default and glyph coverage is verified before a PDF is changed. The UI exposes a separate, off-by-default option for the approved metric-compatible mappings Arial→Liberation Sans, Times New Roman→Liberation Serif, Courier New→Liberation Mono, Calibri→Carlito, and Cambria→Caladea; substitutions are returned as warnings. Malformed, ambiguous, and oversized fonts are rejected.
+## Tests and reproducible evaluation
 
-The bundled font binaries and their license records are under `app/assets/pdf-fonts/`. The production container also installs DejaVu, Liberation, Carlito, Caladea, Noto, Open Sans, and Roboto packages for broader offline coverage.
-
----
-
-## 8. Verification & Test Execution
-
-Run the complete test suite locally across backend, frontend, accessibility, and static analysis:
+From the project root with the Python development environment active:
 
 ```bash
-# Activate the Python environment from the local quickstart
-source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 npm ci
 npx playwright install chromium
 
-# Backend unit, security, and integration tests
-PYTHONPATH=. python -m pytest tests/ -v
+# Backend tests and targeted deterministic evaluation
+python -m pytest tests/ -v
+python -m pytest tests/evals/test_deterministic_evals.py -v
 
-# Playwright E2E, accessibility, and visual regression tests
+# Frontend unit tests, desktop and mobile E2E, API, and accessibility checks
+npm run test:unit
 npx playwright test
 
-# Vitest client unit tests
-npm run test:unit
-
-# Run static code hygiene and strict type checking
+# Lint, formatting, and analysis-package type checks
 ruff check .
 ruff format --check .
 mypy app/ai
 ```
 
+[GitHub CI](.github/workflows/ci-full.yml) runs the backend with PostgreSQL, runs Ruff and Mypy, scans dependency licenses and vulnerabilities, and runs Vitest plus the Playwright browser suite. The Playwright job installs the Python development requirements because its PDF font fixture uses `pytest`.
+
+The deterministic evaluation suite checks explicit fixture thresholds and behaviors:
+
+| Check | What the fixture verifies |
+| --- | --- |
+| Retrieval Hit Rate@3 | At least 80% on the 25-question golden set, requiring the answer evidence on the expected page |
+| PII detector recall | At least 90% on the mock PII documents |
+| Page coordinates and citation schema | Rotation transforms and source-rectangle validation |
+| Redaction | Sensitive fixture strings are absent from extracted text and decompressed bytes, and tested metadata is scrubbed |
+| Untrusted document instructions | The fixture’s document instructions do not override the evidence query |
+
+These are regression checks. Scores and latency from a specific run should be interpreted with its corpus, environment, and evaluation method.
+
+## Production deployment
+
+The [deployment workflow](.github/workflows/deploy-cloud-run.yml) uses GitHub OIDC and Google Cloud Workload Identity Federation. It runs on pushes to `main` and can also be started manually. It first verifies access to Cloud Run and Firebase Hosting in the `vellakshya-gcp` project.
+
+1. Confirm the [CI workflow](.github/workflows/ci-full.yml) passed for the commit intended for release. CI and deployment are separate GitHub Actions workflows.
+2. Enable the repository variable `GCP_DEPLOY_ENABLED` for the release. A push to `main` can deploy while it is enabled. For a manual run, choose `main` and uncheck `verify_only`.
+3. Verify that both the `vellakshya` Cloud Run deployment and the Firebase Hosting deployment completed, then check `/api/health` and smoke-test the affected feature.
+4. Return `GCP_DEPLOY_ENABLED` to `false` after a one-time release. Runs can still verify access while production deployment is disabled.
+
+For setup and deeper release checks, see the [OIDC configuration guide](docs/GITHUB_OIDC_SETUP.md), [Cloud Run deployment checklist](docs/CLOUD_RUN_DEPLOYMENT_CHECKLIST.md), and [QA and release checklist](docs/QA_TEST_PLAN_AND_RELEASE_CHECKLIST.md).
+
+## Architecture and validation references
+
+The [architecture decision records](docs/adr/) document the evolution of the system. Some describe past model-backed designs, assumptions, or alternatives. The current PDF Analysis and glossary flows are governed by the deterministic runtime described above.
+
+| Record | Subject |
+| --- | --- |
+| [ADR 0001](docs/adr/0001-hybrid-search-over-pure-vector.md) | Hybrid retrieval and reciprocal rank fusion |
+| [ADR 0002](docs/adr/0002-postgresql-pgvector-vs-specialized-vector-dbs.md) | PostgreSQL and pgvector design rationale |
+| [ADR 0003](docs/adr/0003-citations-by-chunk-id.md) | Server-resolved citations |
+| [ADR 0004](docs/adr/0004-local-first-pii-detection.md) | Local statutory PII detection |
+| [ADR 0005](docs/adr/0005-one-embedding-model-with-generation-only-fallback.md) | Historical model and fallback design |
+| [ADR 0006](docs/adr/0006-pdf-work-in-process-pool.md) | Native PDF work in a process pool |
+| [ADR 0007](docs/adr/0007-pymupdf-licensing-and-engine-abstraction.md) | PDF engine abstraction and browser fallback |
+| [ADR 0008](docs/adr/0008-crdt-collaboration-and-yjs-sync.md) | Collaboration and synchronization design |
+
+The [document analysis validation guide](docs/DOCUMENT_AI_VALIDATION.md) also records broader test scenarios and earlier implementation context.
+
 ---
 
-## 9. Google Cloud Platform Deployment & CI/CD
+## License and credits
 
-The [deployment workflow](.github/workflows/deploy-cloud-run.yml) runs on pushes to `main` and supports manual dispatch. It authenticates with Google Cloud through GitHub OIDC and Workload Identity Federation, then verifies access to Cloud Run and Firebase Hosting.
+Vellakshya is licensed under the [Apache License 2.0](LICENSE). Bundled dependencies and fonts retain their respective licenses.
 
-```mermaid
-flowchart LR
-    START["Push to main or manual dispatch"] --> VERIFY["Verify Cloud Run and Firebase access"]
-    VERIFY --> GATE{"Deployment enabled for this run?"}
-    GATE -->|Yes| RUN["Build and deploy to Cloud Run"]
-    RUN --> CDN["Deploy Firebase Hosting"]
-    GATE -->|No| DONE["Record access verification"]
-```
+**Author, lead architect, and engineering contributor:** Giri Manohar Vemula
 
-* **Continuous integration (`ci-full.yml`):** Runs Ruff, Mypy, backend pytest with PostgreSQL and `pgvector`, Vitest, and Playwright in a separate workflow.
-* **Production deployment:** Set the repository variable `GCP_DEPLOY_ENABLED` to `true`. For a manual run on `main`, also set `verify_only` to `false`. The workflow deploys the `vellakshya` Cloud Run service in `us-central1`, followed by Firebase Hosting for `vellakshya-gcp`. Confirm that both deploy steps succeeded, then check `/api/health` on the hosted site.
-
----
-
-## 10. License
-
-Authored and maintained by **Giri Manohar Vemula** ([LinkedIn Profile](https://www.linkedin.com/in/manoharv511) | [GitHub Profile](https://github.com/ManoharVit)).
-
-Licensed under the [Apache-2.0 License](LICENSE).
+[LinkedIn](https://www.linkedin.com/in/manoharv511) · [GitHub](https://github.com/ManoharVit)

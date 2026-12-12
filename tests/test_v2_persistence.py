@@ -7,12 +7,16 @@ tamper detection, RBAC authorization, threaded geometry comments, and hash-chain
 
 import hashlib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import fitz
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.services.document_service import DocumentService
+from app.models.db import SessionLocal, User
+from app.services.document_service import DocumentService, VersionConflictError
 from app.services.storage import storage_instance
 
 client = TestClient(app)
@@ -454,3 +458,61 @@ def test_v2_hash_chained_audit_trail():
             f"Hash mismatch in audit chain at event {event['id']}"
         )
         prev_hash = event["event_hash"]
+
+
+def test_competing_operations_preserve_the_committed_revision(monkeypatch):
+    first_actor = str(uuid.uuid4())
+    second_actor = str(uuid.uuid4())
+    with SessionLocal() as db:
+        db.add_all(
+            User(
+                id=actor,
+                email=f"{actor}@example.test",
+                display_name="Test editor",
+                hashed_password="unused",
+                salt="unused",
+            )
+            for actor in (first_actor, second_actor)
+        )
+        db.commit()
+        document, _ = DocumentService.create_document(
+            db, first_actor, "Concurrent edit", create_sample_pdf(num_pages=1)
+        )
+        doc_id = document.id
+        DocumentService.share_document(db, doc_id, first_actor, second_actor, "editor")
+
+    second_has_read_base = Event()
+    first_finished = Event()
+    check_permission = DocumentService.check_permission
+
+    def pause_second_edit(db, doc_id, actor_id, required_role="viewer"):
+        role = check_permission(db, doc_id, actor_id, required_role)
+        if actor_id == second_actor:
+            second_has_read_base.set()
+            assert first_finished.wait(timeout=10)
+        return role
+
+    monkeypatch.setattr(DocumentService, "check_permission", staticmethod(pause_second_edit))
+    first_pdf = create_sample_pdf(num_pages=1, text="First edit")
+    second_pdf = create_sample_pdf(num_pages=1, text="Second edit")
+
+    def apply_edit(actor, content):
+        with SessionLocal() as db:
+            version, _ = DocumentService.apply_operation(
+                db, doc_id, actor, "edit", 1, str(uuid.uuid4()), {}, content
+            )
+            return version.object_key
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending_edit = pool.submit(apply_edit, second_actor, second_pdf)
+        try:
+            assert second_has_read_base.wait(timeout=10)
+            object_key = apply_edit(first_actor, first_pdf)
+        finally:
+            first_finished.set()
+        with pytest.raises(VersionConflictError):
+            pending_edit.result(timeout=10)
+
+    assert storage_instance.get_object(object_key) == first_pdf
+    with SessionLocal() as db:
+        assert DocumentService.verify_document_integrity(db, doc_id)["verified"]

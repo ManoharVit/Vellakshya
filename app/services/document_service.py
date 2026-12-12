@@ -11,6 +11,8 @@ import json
 import uuid
 from typing import Any, Optional
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.db import (
@@ -184,6 +186,19 @@ class DocumentService:
         )
         return docs
 
+    @staticmethod
+    def _find_operation_version(
+        db: Session, doc_id: str, idempotency_key: str
+    ) -> DocumentVersion | None:
+        return db.scalar(
+            select(DocumentVersion)
+            .join(DocumentOperation, DocumentOperation.output_version_id == DocumentVersion.id)
+            .where(
+                DocumentOperation.document_id == doc_id,
+                DocumentOperation.idempotency_key == idempotency_key,
+            )
+        )
+
     @classmethod
     def apply_operation(
         cls,
@@ -201,25 +216,16 @@ class DocumentService:
         Enforces optimistic concurrency checking against base_version (HTTP 409 on conflict).
         Returns: (new_or_existing_version, is_idempotent_replay)
         """
-        # Idempotency check scoped to this document
-        existing_op = (
-            db.query(DocumentOperation)
-            .filter_by(document_id=doc_id, idempotency_key=idempotency_key)
-            .first()
-        )
-        if existing_op and existing_op.output_version_id:
-            existing_ver = (
-                db.query(DocumentVersion).filter_by(id=existing_op.output_version_id).first()
-            )
-            if existing_ver:
-                return existing_ver, True
-
         doc = db.query(Document).filter_by(id=doc_id).first()
         if not doc:
             raise DocumentNotFoundError(f"Document {doc_id} not found.")
 
         # Check permissions: Requires 'editor' or higher
         cls.check_permission(db, doc_id, actor_id, required_role="editor")
+
+        existing_ver = cls._find_operation_version(db, doc_id, idempotency_key)
+        if existing_ver is not None:
+            return existing_ver, True
 
         # Concurrency verification: Base version must match active version
         if base_version != doc.current_version:
@@ -240,11 +246,9 @@ class DocumentService:
         new_version_id = str(uuid.uuid4())
         new_object_key = f"documents/{doc_id}/versions/{next_version_no}.pdf"
 
-        # 1. Store immutable output binary in object store
-        storage_instance.store_object(new_object_key, transformed_pdf_bytes, "application/pdf")
         sha256_digest = storage_instance.compute_sha256(transformed_pdf_bytes)
 
-        # 2. Create new DocumentVersion record
+        # Reserve the version number before writing to its object key.
         new_ver = DocumentVersion(
             id=new_version_id,
             document_id=doc_id,
@@ -256,9 +260,24 @@ class DocumentService:
             created_by=actor_id,
         )
         db.add(new_ver)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError as error:
+            db.rollback()
+            existing_ver = cls._find_operation_version(db, doc_id, idempotency_key)
+            if existing_ver is not None:
+                return existing_ver, True
+            active_version = db.scalar(
+                select(Document.current_version).where(Document.id == doc_id)
+            )
+            if active_version is not None and active_version != base_version:
+                raise VersionConflictError(
+                    f"Version conflict: Operation specified baseVersion={base_version}, "
+                    f"but active document is at current_version={active_version}."
+                ) from error
+            raise
 
-        # 3. Create DocumentOperation log record
+        # Create DocumentOperation log record
         op_record = DocumentOperation(
             document_id=doc_id,
             input_version_id=parent_ver.id,
@@ -272,7 +291,7 @@ class DocumentService:
         )
         db.add(op_record)
 
-        # 4. Generate signed integrity manifest
+        # Generate signed integrity manifest
         manifest_payload = {
             "document_id": doc_id,
             "version_no": next_version_no,
@@ -294,7 +313,7 @@ class DocumentService:
         )
         db.add(manifest_record)
 
-        # 5. Append-only Hash Chained Audit Event
+        # Append-only Hash Chained Audit Event
         all_audits = db.query(AuditEvent).filter_by(document_id=doc_id).all()
         prev_hashes = {a.previous_event_hash for a in all_audits}
         head_event = None
@@ -324,10 +343,12 @@ class DocumentService:
         )
         db.add(audit_event)
 
-        # 6. Advance document active current_version
+        # Advance document active current_version
         doc.current_version = next_version_no
         doc.updated_at = utc_now()
 
+        db.flush()
+        storage_instance.store_object(new_object_key, transformed_pdf_bytes, "application/pdf")
         db.commit()
         db.refresh(new_ver)
         return new_ver, False

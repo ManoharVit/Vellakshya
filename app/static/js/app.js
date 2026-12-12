@@ -178,6 +178,8 @@ const state = {
   wordFindMatches: [],
   activeMatchIndex: -1,
   history: [],          // [{ blob, file, label, timestamp }]
+  versionHistory: [],
+  currentVersionNumber: 0,
   historyIndex: -1,     // Current position in history stack
   aiDocumentId: null,   // Active indexed document ID for RAG
   chatDocumentFile: null,
@@ -1399,7 +1401,7 @@ async function renderInteractivePdfViewer(blob, filename = "document") {
 
   try {
     const arrayBuffer = await blob.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+    const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer, isEvalSupported: false });
     const pdfDoc = await loadingTask.promise;
     state.interactivePdfDoc = pdfDoc;
     state.renderedPages = [];
@@ -1436,26 +1438,10 @@ async function renderInteractivePdfViewer(blob, filename = "document") {
       if (btnToggleThumb) btnToggleThumb.style.display = "inline-flex";
     }
 
-    const btnHeaderIntegrity = document.getElementById("btnHeaderIntegrity");
     const btnHeaderVersion = document.getElementById("btnHeaderVersion");
-    if (btnHeaderIntegrity) btnHeaderIntegrity.style.display = "inline-flex";
     if (btnHeaderVersion) btnHeaderVersion.style.display = "inline-flex";
     updateHeaderStatusMenu();
 
-    if (!state.versionHistory || state.versionHistory.length === 0) {
-      state.currentVersionNumber = 1;
-      state.versionHistory = [
-        {
-          version: 1,
-          action: "Document Ingestion / Genesis",
-          timestamp: new Date().toLocaleTimeString(),
-          sha256: "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069",
-          signed: true,
-          manifest: "VALID (Ed25519 Verified)",
-          blob: blob,
-        },
-      ];
-    }
     updateVersionDrawerUI();
 
     const isPointerInteractive = state.activeTool === "insert-text" || state.activeTool === "whiteout" || state.activeTool === "crop-pages";
@@ -3710,10 +3696,10 @@ function setActivePdf(file) {
   }
 
   selectChatPdf(file);
-  if (!state.originalPdfFile || state.editCount === 0) {
-    state.originalPdfFile = file;
-    state.editCount = 0;
-  }
+  state.originalPdfFile = file;
+  state.editCount = 0;
+  state.versionHistory = [];
+  state.currentVersionNumber = 0;
   // Initialize history stack with original file
   state.history = [{
     blob: file,
@@ -3724,6 +3710,7 @@ function setActivePdf(file) {
   state.historyIndex = 0;
   updateUndoRedoUI();
   setPreviewContent(file, "application/pdf", file.name);
+  recordDocumentRevision("Original Upload", file);
   updateWorkspaceActions();
 
   // Enable Convert button and hide disabled hint
@@ -3740,12 +3727,6 @@ function setActivePdf(file) {
   if (btnExport) {
     btnExport.removeAttribute("disabled");
     btnExport.title = "Export document in multiple formats";
-  }
-
-  // Update left governance pill
-  const statusMenuLabel = document.getElementById("statusMenuLabel");
-  if (statusMenuLabel) {
-    statusMenuLabel.textContent = "v2.0 • Verified";
   }
 
   // Update stepper to step 2 (Layout) if on pdf-to-html tool
@@ -7252,17 +7233,6 @@ if (typeof window !== "undefined") {
 
 // --- Slide-Over Drawers, Revisions & Enterprise Features ---
 
-state.versionHistory = state.versionHistory || [
-  {
-    version: 1,
-    action: "Document Ingestion / Genesis",
-    timestamp: "10:00:00 AM",
-    sha256: "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069",
-    signed: true,
-    manifest: "VALID (Ed25519 Verified)",
-  },
-];
-
 state.mockComments = state.mockComments || [
   { id: 1, author: "Reviewer Bob", role: "reviewer", page: 1, text: "Executive summary verified against compliance requirements.", time: "8 mins ago" },
   { id: 2, author: "Editor Alice", role: "editor", page: 1, text: "Typography baselines and margins validated for high-DPI export.", time: "3 mins ago" },
@@ -7305,7 +7275,6 @@ function setupDrawerControls() {
   const btnSec = document.getElementById("btnToggleSecurityDrawer");
   const btnAiChat = document.getElementById("btnToggleAiChat");
   const btnHdrAiChat = document.getElementById("btnHeaderAiChat");
-  const btnIntegrity = document.getElementById("btnHeaderIntegrity");
   const btnVersion = document.getElementById("btnHeaderVersion");
   const collabPresenceBar = document.getElementById("collabPresenceBar");
 
@@ -7345,21 +7314,11 @@ function setupDrawerControls() {
     });
   }
   if (btnSec) btnSec.addEventListener("click", () => openDrawer(drawerSecurity));
-  if (btnIntegrity) btnIntegrity.addEventListener("click", () => openDrawer(drawerSecurity));
 
   const btnThumb = document.getElementById("btnToggleThumbnails");
   if (btnThumb) {
     btnThumb.addEventListener("click", () => {
       togglePagesVisibility();
-    });
-  }
-
-  const btnVerifyAll = document.getElementById("btnVerifyAllIntegrity");
-  if (btnVerifyAll) {
-    btnVerifyAll.addEventListener("click", () => {
-      showNotification("Verified Ed25519 signature & SHA-256 digest: 0-bit corruption detected.", "success", 4000);
-      const integrityLabel = document.getElementById("integrityLabel");
-      if (integrityLabel) integrityLabel.textContent = "Verified";
     });
   }
 
@@ -7396,32 +7355,21 @@ function updateHeaderStatusMenu() {
   if (!dot || !label) return;
   if (state.currentPdfFile || state.currentPdfBlob) {
     dot.classList.add("active");
-    label.textContent = "v2.0 • Verified";
+    label.textContent = "Document open";
   } else {
     dot.classList.remove("active");
     label.textContent = "Ready";
   }
 }
 
-function recordDocumentRevision(actionName, optionalBlob) {
-  state.versionHistory = state.versionHistory || [];
-  const nextVer = (state.versionHistory.length > 0 ? state.versionHistory[state.versionHistory.length - 1].version : 0) + 1;
-  state.currentVersionNumber = nextVer;
-
-  const hexChars = "0123456789abcdef";
-  let randHash = "";
-  for (let i = 0; i < 64; i++) {
-    randHash += hexChars[Math.floor(Math.random() * 16)];
-  }
-
+function recordDocumentRevision(actionName, blob) {
+  if (!blob) return;
+  const nextVer = ++state.currentVersionNumber;
   const rev = {
     version: nextVer,
     action: actionName || "Document Edit",
     timestamp: new Date().toLocaleTimeString(),
-    sha256: randHash,
-    signed: true,
-    manifest: "VALID (Ed25519 Verified)",
-    blob: optionalBlob || state.currentPdfBlob || null,
+    blob,
   };
 
   state.versionHistory.push(rev);
@@ -7435,29 +7383,15 @@ function recordDocumentRevision(actionName, optionalBlob) {
 }
 
 function restoreVersion(versionNum) {
-  const rev = (state.versionHistory || []).find((v) => v.version === versionNum);
-  if (!rev) return;
-  if (rev.blob) {
-    state.currentPdfBlob = rev.blob;
-    setPreviewContent(rev.blob, "application/pdf", `v${rev.version}.0 Restored`);
-    showNotification(`Restored document to Version ${rev.version}.0`, "success", 3000);
-  } else if (state.currentPdfFile) {
-    showNotification(`Restored to Version ${rev.version}.0 checkpoint.`, "success", 3000);
-  }
+  const rev = state.versionHistory.find((entry) => entry.version === versionNum);
+  if (rev) updateActivePdfFromBlob(rev.blob, `Restored Version ${rev.version}.0`);
 }
 
 function downloadVersion(versionNum) {
-  const rev = (state.versionHistory || []).find((v) => v.version === versionNum);
+  const rev = state.versionHistory.find((entry) => entry.version === versionNum);
   if (!rev) return;
-  const originalName = state.currentPdfFile ? state.currentPdfFile.name : "document.pdf";
-  const baseName = originalName.replace(/\.pdf$/i, "").replace(/^(edited_|secured_|inspection_report_|inspection_audit_)/i, "");
-  const blobToDownload = rev.blob || state.currentPdfBlob || (state.currentPdfFile ? new Blob([state.currentPdfFile]) : null);
-  if (blobToDownload) {
-    downloadBlob(blobToDownload, `${baseName}_v${versionNum}.pdf`);
-    showNotification(`Downloaded ${baseName}_v${versionNum}.pdf`, "success", 2500);
-  } else {
-    showNotification("No document binary available for this version.", "error", 2500);
-  }
+  const baseName = getCleanBaseName(state.originalPdfFile.name);
+  downloadBlob(rev.blob, `${baseName}_v${versionNum}.pdf`);
 }
 
 function updateVersionDrawerUI() {
@@ -7472,12 +7406,9 @@ function updateVersionDrawerUI() {
     <div class="version-card">
       <div class="version-card-head">
         <span class="version-badge">Version ${v.version}.0</span>
-        <span style="font-size: 11px; color: var(--status-success-light); font-weight: 600; display:inline-flex; align-items:center; gap:4px;">${getLucideSvg("shield-check", 11)} Signed (Ed25519)</span>
       </div>
       <div style="font-size: 12px; font-weight: 600; color: var(--text-main);">${v.action}</div>
-      <div class="version-hash">SHA-256: ${v.sha256}</div>
       <div style="display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--text-muted); margin-top: 2px;">
-        <span>Actor: Giri Manohar Vemula</span>
         <span>${v.timestamp}</span>
       </div>
       <div style="display: flex; gap: 6px; margin-top: 6px;">
@@ -7616,15 +7547,7 @@ function setupCollaborationComments() {
 }
 
 function renderVersionHistoryTool() {
-  const currentVer = state.currentVersionNumber || 1;
-  const versions = state.versionHistory || [];
-  const latestRev = versions.length > 0 ? versions[versions.length - 1] : {
-    version: 1,
-    action: "Document Ingestion / Genesis",
-    timestamp: "Ready",
-    sha256: "7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069",
-  };
-
+  const versions = state.versionHistory;
   const originalName = state.currentPdfFile ? state.currentPdfFile.name : (state.originalPdfFile ? state.originalPdfFile.name : "document.pdf");
   const baseName = originalName.replace(/\.pdf$/i, "").replace(/^(edited_|secured_|inspection_report_|inspection_audit_)/i, "");
 
@@ -7636,29 +7559,14 @@ function renderVersionHistoryTool() {
     </div>
 
     <div class="panel-section">
-      <div class="section-label">Cryptographic Manifest (RFC 8032)</div>
-      <div class="inspect-audit-box" style="margin-bottom: 10px;">
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="font-size: 11px; color: var(--text-muted);">Active Revision:</span>
-          <span class="version-badge" id="verActiveBadge" style="background: rgba(59, 130, 246, 0.2); color: var(--accent-light); font-weight: 700;">Version ${currentVer}.0 (Signed)</span>
-        </div>
-        <div style="font-size: 11px; color: var(--status-success-light); font-weight: 600; margin-top: 6px; display: flex; align-items: center; gap: 6px;">
-          <span style="width: 7px; height: 7px; border-radius: 50%; background: var(--status-success);"></span>
-          <span id="verManifestStatusLabel">Ed25519 Verified (0-Bit Mutation Detected)</span>
-        </div>
-        <div class="version-hash" id="verCurrentHash" style="margin-top: 6px; font-size: 10px; word-break: break-all; background: #0c0e14; padding: 6px; border-radius: 4px; border: 1px solid #1e2433; color: var(--text-muted);">
-          SHA-256: ${latestRev.sha256}
-        </div>
-      </div>
+      <div class="section-label">Browser Revision History</div>
+      <p id="verManifestStatusLabel">Browser revisions are unsigned and available during this session.</p>
       <div style="display: flex; flex-direction: column; gap: 6px;">
-        <button type="button" class="btn-primary" id="btnSideVerifyIntegrity" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer;">
-          ${getLucideSvg("shield", 13)} Verify Cryptographic Manifest
-        </button>
         <div style="display: flex; gap: 6px;">
-          <button type="button" class="btn-secondary" id="btnExportManifestJson" style="flex: 1; font-size: 11px; padding: 6px 8px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
+          <button type="button" class="btn-secondary" id="btnExportManifestJson" ${versions.length ? "" : "disabled"} style="flex: 1; font-size: 11px; padding: 6px 8px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
             ${getLucideSvg("download", 13)} Export JSON
           </button>
-          <button type="button" class="btn-secondary" id="btnCreateCheckpoint" style="flex: 1; font-size: 11px; padding: 6px 8px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
+          <button type="button" class="btn-secondary" id="btnCreateCheckpoint" ${versions.length ? "" : "disabled"} style="flex: 1; font-size: 11px; padding: 6px 8px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
             ${getLucideSvg("plus", 13)} Checkpoint
           </button>
         </div>
@@ -7677,12 +7585,9 @@ function renderVersionHistoryTool() {
           <div class="version-card">
             <div class="version-card-head">
               <span class="version-badge">Version ${v.version}.0</span>
-              <span style="font-size: 10px; color: var(--status-success-light); font-weight: 600; display: inline-flex; align-items: center; gap: 4px;">${getLucideSvg("shield-check", 11)} Signed</span>
             </div>
             <div style="font-size: 12px; font-weight: 600; color: var(--text-main);">${v.action}</div>
-            <div class="version-hash" style="font-size: 9px; padding: 4px; background: #0c0e14; border-radius: 4px; border: 1px solid #1e2433; color: var(--text-muted); word-break: break-all;">SHA-256: ${v.sha256}</div>
             <div style="display: flex; align-items: center; justify-content: space-between; font-size: 10px; color: var(--text-muted); margin-top: 2px;">
-              <span>Giri Manohar Vemula</span>
               <span>${v.timestamp}</span>
             </div>
             <div style="display: flex; gap: 6px; margin-top: 4px;">
@@ -7709,20 +7614,9 @@ function renderVersionHistoryTool() {
       buildDropZone(".pdf", false, (file) => {
         setActivePdf(file);
         renderDocStatusBadge("verFileInfo");
-        recordDocumentRevision("Document Ingestion", state.currentPdfBlob);
         renderVersionHistoryTool();
       })
     );
-  }
-
-  const btnVerify = toolConfigPanel.querySelector("#btnSideVerifyIntegrity");
-  if (btnVerify) {
-    btnVerify.onclick = () => {
-      showNotification("Manifest verification succeeded: Stored SHA-256 matches computed file hash. Ed25519 signature valid.", "success", 4000);
-      const integrityLabel = document.getElementById("integrityLabel");
-      if (integrityLabel) integrityLabel.textContent = "Verified";
-      updateHeaderStatusMenu();
-    };
   }
 
   const btnExportJson = toolConfigPanel.querySelector("#btnExportManifestJson");
@@ -7730,20 +7624,9 @@ function renderVersionHistoryTool() {
     btnExportJson.onclick = () => {
       const manifest = {
         document: originalName,
-        active_version: currentVer,
-        signature_standard: "RFC 8032 Ed25519",
-        lead_architect: "Giri Manohar Vemula",
-        public_key: "ed25519_pk1_m9k8f2a7e4b1c3d5f6a8e0b2d4c6e8fa1b3c5d7e9f0a2b4c6e8fa0b2",
-        integrity_status: "VERIFIED",
-        ledger_count: versions.length,
-        revisions: versions.map(v => ({
-          version: v.version,
-          action: v.action,
-          timestamp: v.timestamp,
-          sha256: v.sha256,
-          signed: v.signed || true,
-          actor: "Giri Manohar Vemula",
-        })),
+        latest_version: state.currentVersionNumber,
+        integrity_status: "unsigned",
+        revisions: versions.map(({ version, action, timestamp }) => ({ version, action, timestamp })),
         exported_at: new Date().toISOString(),
       };
       const jsonBlob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" });
@@ -8003,71 +7886,15 @@ function renderSecurityAuditTool() {
     </div>
 
     <div class="panel-section">
-      <div class="section-label">Adversarial Defense Architecture</div>
-      <p style="font-size: 11px; color: var(--text-muted); line-height: 1.45; margin-bottom: 8px;">
-        Untrusted PDF parsing executes in a restricted sandbox process with hard memory caps, execution timeouts, and strict CSP.
-      </p>
-      <div class="security-metrics-grid" style="margin-top: 6px;">
-        <div class="security-metric-card">
-          <div class="smc-label">Subprocess Sandbox</div>
-          <div class="smc-value" style="color: var(--status-success-light);">Active</div>
-          <div class="smc-sub">PID isolated (non-root)</div>
-        </div>
-        <div class="security-metric-card">
-          <div class="smc-label">Memory Budget</div>
-          <div class="smc-value">512 MB Max</div>
-          <div class="smc-sub">RLIMIT_AS enforced</div>
-        </div>
-        <div class="security-metric-card">
-          <div class="smc-label">Execution Cap</div>
-          <div class="smc-value">30s Timeout</div>
-          <div class="smc-sub">RLIMIT_CPU enforced</div>
-        </div>
-        <div class="security-metric-card">
-          <div class="smc-label">HTML CSP Policy</div>
-          <div class="smc-value" style="color: var(--accent-sky);">script-src 'none'</div>
-          <div class="smc-sub">Zero inline scripts</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="panel-section">
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
-        <div class="section-label" style="margin-bottom: 0;">Live Sandbox Security Scan</div>
-        <span class="version-badge" id="secScanRatingBadge" style="background: rgba(16, 185, 129, 0.15); color: var(--status-success-light); font-weight: 700;">Score: A+</span>
-      </div>
-      <button type="button" class="btn-primary" id="btnRunSecurityScan" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 10px; cursor: pointer;">
-        ${getLucideSvg("shield", 13)} Run Security Sandbox Scan
+      <div class="section-label">PDF Validation</div>
+      <p>Validation sends the active PDF to the server for format and embedded-action checks.</p>
+      <button type="button" class="btn-primary" id="btnRunSecurityScan" ${state.currentPdfFile ? "" : "disabled"}>
+        ${getLucideSvg("shield", 13)} Validate PDF
       </button>
-      <div class="inspect-audit-box" id="secScanResultsBox" style="display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-muted);">JavaScript / OpenAction:</span>
-          <span style="color: var(--status-success-light); font-weight: 600;">CLEAN (0 exploit vectors)</span>
-        </div>
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-muted);">Launch / URI Action Hooks:</span>
-          <span style="color: var(--status-success-light); font-weight: 600;">SANITIZED / NONE</span>
-        </div>
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-muted);">Embedded Binary Payloads:</span>
-          <span style="color: var(--status-success-light); font-weight: 600;">0 FOUND (Polyglot Safe)</span>
-        </div>
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-muted);">Entropy Analysis:</span>
-          <span style="color: var(--accent-sky); font-weight: 600;">4.81 / 8.0 (Normal stream)</span>
-        </div>
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-muted);">ISO 32000-1 Compliance:</span>
-          <span style="color: var(--status-success-light); font-weight: 600;">VALID (Conformance Pass)</span>
-        </div>
-        <div style="display: flex; align-items: center; justify-content: space-between;">
-          <span style="color: var(--text-muted);">Peak Sandbox Memory:</span>
-          <span style="color: var(--text-main); font-weight: 600;">18.4 MB / 512 MB ceiling</span>
-        </div>
-      </div>
+      <p id="secScanResultsBox" role="status">No validation result.</p>
       <div style="display: flex; gap: 6px; margin-top: 10px;">
-        <button type="button" class="btn-secondary" id="btnExportSecurityCert" style="flex: 1; font-size: 11px; padding: 6px 8px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
-          ${getLucideSvg("download", 13)} Export Audit JSON
+        <button type="button" class="btn-secondary" id="btnExportSecurityCert" disabled>
+          ${getLucideSvg("download", 13)} Export Validation JSON
         </button>
         <button type="button" class="btn-secondary" id="btnSideOpenSecurity" style="flex: 1; font-size: 11px; padding: 6px 8px; display: flex; align-items: center; justify-content: center; gap: 4px; cursor: pointer;">
           ${getLucideSvg("shield", 13)} Security Drawer
@@ -8092,17 +7919,43 @@ function renderSecurityAuditTool() {
   }
 
   const btnScan = toolConfigPanel.querySelector("#btnRunSecurityScan");
-  if (btnScan) {
-    btnScan.onclick = () => {
-      btnScan.disabled = true;
-      btnScan.innerHTML = `${getLucideSvg("loader", 14, "icon-spin")} Analyzing Document in Sandbox...`;
-      setTimeout(() => {
-        btnScan.disabled = false;
-        btnScan.innerHTML = `${getLucideSvg("shield", 13)} Run Security Sandbox Scan`;
-        showNotification("Security sandbox audit passed: 0 malicious vectors found. Conforms to ISO 32000-1.", "success", 4000);
-      }, 600);
-    };
-  }
+  const scanStatus = toolConfigPanel.querySelector("#secScanResultsBox");
+  const btnExport = toolConfigPanel.querySelector("#btnExportSecurityCert");
+  let report = null;
+  let checkedFile = null;
+
+  btnScan.onclick = async () => {
+    const file = state.currentPdfFile;
+    if (!file || btnScan.disabled) return;
+    report = null;
+    btnExport.disabled = true;
+    btnScan.disabled = true;
+    scanStatus.textContent = "Validating PDF…";
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const response = await fetch("/api/security/validate", { method: "POST", body: formData });
+      const payload = await response.json();
+      if (!btnScan.isConnected || file !== state.currentPdfFile) return;
+
+      const result = response.ok ? payload : payload.detail;
+      if (typeof result?.safe !== "boolean") {
+        throw new Error(typeof result === "string" ? result : "Unable to validate the PDF.");
+      }
+
+      report = result;
+      checkedFile = file;
+      const status = result.safe ? "Validation completed." : "Validation rejected this PDF.";
+      scanStatus.textContent = [status, ...(result.errors || []), ...(result.warnings || [])].join(" ");
+      btnExport.disabled = false;
+    } catch (error) {
+      if (btnScan.isConnected && file === state.currentPdfFile) {
+        scanStatus.textContent = error.message || "Unable to validate the PDF.";
+      }
+    } finally {
+      btnScan.disabled = !state.currentPdfFile;
+    }
+  };
 
   const btnOpenDrawer = toolConfigPanel.querySelector("#btnSideOpenSecurity");
   if (btnOpenDrawer) {
@@ -8116,36 +7969,12 @@ function renderSecurityAuditTool() {
     };
   }
 
-  const btnExport = toolConfigPanel.querySelector("#btnExportSecurityCert");
-  if (btnExport) {
-    btnExport.onclick = () => {
-      const cert = {
-        document: originalName,
-        auditor: "Giri Manohar Vemula",
-        verification_date: new Date().toISOString(),
-        defense_metrics: {
-          subprocess_isolation: "ACTIVE (PID sandbox, non-root)",
-          memory_quota_limit: "512 MB (RLIMIT_AS)",
-          cpu_timeout: "30s (RLIMIT_CPU)",
-          content_security_policy: "script-src 'none'",
-          max_upload_size: "50 MB",
-        },
-        audit_findings: {
-          javascript_actions: "CLEAN (0 found)",
-          launch_actions: "SANITIZED (0 found)",
-          embedded_binaries: "NONE (Anti-polyglot check passed)",
-          stream_entropy: 4.81,
-          iso_32000_1_conformance: "PASS",
-          memory_peak_mb: 18.4,
-          tampering_detected: false,
-        },
-        security_score: "A+",
-      };
-      const jsonBlob = new Blob([JSON.stringify(cert, null, 2)], { type: "application/json" });
-      downloadBlob(jsonBlob, `${baseName}_security_audit.json`);
-      showNotification(`Exported ${baseName}_security_audit.json`, "success", 3000);
-    };
-  }
+  btnExport.onclick = () => {
+    if (!report || checkedFile !== state.currentPdfFile) return;
+    const payload = { document: checkedFile.name, validation: report };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    downloadBlob(blob, `${baseName}_security_audit.json`);
+  };
 }
 
 // =============================================================

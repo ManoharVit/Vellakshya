@@ -66,12 +66,8 @@
                 <div class="header-status-dropdown" id="headerStatusDropdown" style="display: none;">
                     <div class="status-dropdown-header">Document Governance &amp; Security</div>
                     <div class="status-dropdown-body">
-                        <button type="button" class="btn-integrity-pill" id="btnHeaderIntegrity" style="display: none;" title="Cryptographic Integrity: Ed25519 Signed Manifest">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
-                            <span id="integrityLabel">Verified</span>
-                        </button>
                         <button type="button" class="btn-version-pill" id="btnHeaderVersion" style="display: none;" title="Document Version History">
-                            <span id="versionLabel">v2.0 (Signed)</span>
+                            <span id="versionLabel">v1.0</span>
                         </button>
                         <div class="collab-presence-bar" id="collabPresenceBar" title="Active document collaborators (Click to view comments)">
                             <span class="collab-status-icon" id="collabStatusIcon"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
@@ -629,15 +625,10 @@
         </div>
         <div class="drawer-body" id="versionHistoryDrawerBody">
             <div class="drawer-summary-box">
-                <div class="drawer-summary-title">Immutable Content Store</div>
-                <div class="drawer-summary-sub">Every operation creates an immutable parent-linked revision with an Ed25519 digital signature and SHA-256 digest.</div>
+                <div class="drawer-summary-title">Browser Revisions</div>
+                <div class="drawer-summary-sub">History holds unsigned snapshots for the open document in this browser session.</div>
             </div>
             <div class="version-timeline" id="versionTimelineList"></div>
-            <div style="margin-top: 16px; padding: 12px; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.2); border-radius: 6px;">
-                <button type="button" class="btn-primary" id="btnVerifyAllIntegrity" style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg> <span>Run Full Tamper &amp; Manifest Verification</span>
-                </button>
-            </div>
         </div>
     </aside>
 
@@ -685,47 +676,8 @@
         </div>
         <div class="drawer-body" id="securityDrawerBody">
             <div class="drawer-summary-box">
-                <div class="drawer-summary-title">Adversarial Defense Matrix</div>
-                <div class="drawer-summary-sub">All PDF transformations execute within an isolated subprocess with strict memory and CPU quotas.</div>
-            </div>
-            <div class="security-metrics-grid">
-                <div class="security-metric-card">
-                    <div class="smc-label">Execution Isolation</div>
-                    <div class="smc-value" style="color: var(--success);">Subprocess Sandboxed</div>
-                    <div class="smc-sub">RLIMIT_AS &amp; RLIMIT_CPU active</div>
-                </div>
-                <div class="security-metric-card">
-                    <div class="smc-label">Memory Budget</div>
-                    <div class="smc-value">512 MB Max</div>
-                    <div class="smc-sub">OOM bomb neutralization</div>
-                </div>
-                <div class="security-metric-card">
-                    <div class="smc-label">CPU Timeout</div>
-                    <div class="smc-value">30 Seconds</div>
-                    <div class="smc-sub">Prevents parser hang / DOS</div>
-                </div>
-                <div class="security-metric-card">
-                    <div class="smc-label">HTML Security</div>
-                    <div class="smc-value" style="color: var(--text-accent);">script-src 'none'</div>
-                    <div class="smc-sub">Strict Content Security Policy</div>
-                </div>
-                <div class="security-metric-card">
-                    <div class="smc-label">Upload Payload Limit</div>
-                    <div class="smc-value">50 MB Hard Cap</div>
-                    <div class="smc-sub">HTTP 413 Payload Too Large</div>
-                </div>
-                <div class="security-metric-card">
-                    <div class="smc-label">Retention Control</div>
-                    <div class="smc-value" style="color: var(--text-accent);">Owner-Restricted</div>
-                    <div class="smc-sub">DELETE /api/v2/documents/{id}</div>
-                </div>
-            </div>
-            <div style="margin-top: 16px; padding: 12px; background: #12141c; border-radius: 6px; border: 1px solid #232738;">
-                <div style="font-size: 12px; font-weight: 600; color: #f1f5f9; margin-bottom: 4px;">Integrity Algorithm</div>
-                <div style="font-size: 11px; color: #94a3b8;">
-                    SHA-256 linear hash chaining: <code>event_hash = SHA256(canonical || prev_hash)</code>.
-                    Manifest signatures verified using RFC 8032 Ed25519 public keys.
-                </div>
+                <div class="drawer-summary-title">PDF Validation</div>
+                <div class="drawer-summary-sub">Use the Security tool to check the active PDF. The exported report contains the server’s validation results.</div>
             </div>
         </div>
     </aside>

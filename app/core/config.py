@@ -15,6 +15,15 @@ STATIC_DIR = BASE_DIR / "static"
 # Bounded below Google Cloud Run's 32 MiB HTTP/1 payload limit
 MAX_UPLOAD_SIZE_BYTES = 30 * 1024 * 1024  # 30 MiB hard limit
 
+PRODUCTION_BROWSER_ORIGINS = (
+    "https://vellakshya-gcp.web.app",
+    "https://vellakshya-gcp.firebaseapp.com",
+    "https://vellakshya-xb7gehmo6q-uc.a.run.app",
+    "https://vellakshya-489012899784.us-central1.run.app",
+)
+DEVELOPMENT_BROWSER_ORIGINS = ("http://localhost:8000", "http://127.0.0.1:8000")
+
+
 COMPROMISED_FALLBACK_KEYS: Set[str] = {
     "vellakshya_secure_storage_hmac_secret_2026",
     "vellakshya_canonical_manifest_secret_key_2026_ed25519_prod",
@@ -24,6 +33,10 @@ COMPROMISED_FALLBACK_KEYS: Set[str] = {
 def is_production() -> bool:
     env = os.environ.get("ENVIRONMENT", os.environ.get("ENV", "development")).lower()
     return env in ("production", "prod")
+
+
+def browser_origins() -> tuple[str, ...]:
+    return PRODUCTION_BROWSER_ORIGINS + (() if is_production() else DEVELOPMENT_BROWSER_ORIGINS)
 
 
 _CACHED_STORAGE_KEY: bytes | None = None

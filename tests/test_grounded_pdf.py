@@ -148,6 +148,6 @@ def test_locked_pdf_returns_a_readable_error_and_uploads_have_a_size_limit(monke
         )
         assert response.status_code == 422
         assert response.json()["detail"] == "Unlock the PDF before analyzing it."
-        monkeypatch.setattr("app.ai.router.MAX_UPLOAD_SIZE_BYTES", 100)
+        monkeypatch.setattr("app.core.pdf_upload.MAX_UPLOAD_SIZE_BYTES", 100)
         response = client.post("/api/ai/grounded/report", files={"file": ("large.pdf", locked)})
         assert response.status_code == 413

@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services import auth
 
 client = TestClient(app)
 
@@ -42,7 +43,7 @@ def test_two_user_realtime_presence_and_cursor():
     - User B sends presence update -> User A receives live page and cursor updates.
     - User B disconnects -> User A receives user_left notification.
     """
-    room_id = "doc-sync-alpha"
+    room_id = "local-demo:doc-sync-alpha"
 
     with client.websocket_connect(f"/ws/documents/{room_id}?user_id=alice&name=Alice") as ws_alice:
         # 1. Alice connects and receives initial room snapshot
@@ -93,7 +94,7 @@ def test_realtime_comment_and_annotation_broadcasting():
     r"""
     Validates synchronized comment and drawing annotation delivery across active peers.
     """
-    room_id = "doc-sync-annotations"
+    room_id = "local-demo:doc-sync-annotations"
 
     with client.websocket_connect(f"/ws/documents/{room_id}?user_id=charlie&name=Charlie") as ws_c:
         ws_c.receive_json()  # room_state
@@ -145,8 +146,8 @@ def test_multi_room_isolation():
     Validates multi-tenant / multi-document boundary isolation.
     Events in Room A MUST NEVER leak into Room B.
     """
-    room_a = "doc-isolated-A"
-    room_b = "doc-isolated-B"
+    room_a = "local-demo:doc-isolated-A"
+    room_b = "local-demo:doc-isolated-B"
 
     with client.websocket_connect(f"/ws/documents/{room_a}?user_id=userA&name=UserA") as ws_a:
         ws_a.receive_json()  # room_state A
@@ -176,7 +177,7 @@ def test_websocket_heartbeat_ping_pong():
     r"""
     Validates keep-alive heartbeat ping/pong mechanism.
     """
-    room_id = "doc-heartbeat"
+    room_id = "local-demo:doc-heartbeat"
     with client.websocket_connect(f"/ws/documents/{room_id}?user_id=ping_user") as ws:
         ws.receive_json()  # room_state
         ws.send_json({"type": "ping"})
@@ -186,31 +187,89 @@ def test_websocket_heartbeat_ping_pong():
 
 
 def test_active_collaborators_rest_endpoint():
-    r"""
-    Validates GET /api/v2/documents/{doc_id}/collaborators query.
-    """
-    room_id = "doc-roster-check"
+    """Authenticated document members can see active collaborators."""
+    owner_token = auth.create_session_for_user("roster@example.test", user_id="roster_owner")
+    headers = {"Authorization": f"Bearer {owner_token}"}
+    created = client.post(
+        "/api/v2/documents",
+        headers=headers,
+        files={"file": ("test.pdf", create_sample_pdf(), "application/pdf")},
+    )
+    assert created.status_code == 201, created.text
+    doc_id = created.json()["document"]["id"]
+    roster_url = f"/api/v2/documents/{doc_id}/collaborators"
+    assert client.get(roster_url, headers=headers).json()["count"] == 0
 
-    # Initially empty
-    res0 = client.get(f"/api/v2/documents/{room_id}/collaborators")
-    assert res0.status_code == 200
-    assert res0.json()["count"] == 0
+    with client.websocket_connect(
+        f"/ws/documents/{doc_id}?name=Emma", headers=headers
+    ) as websocket:
+        assert websocket.receive_json()["type"] == "room_state"
+        roster = client.get(roster_url, headers=headers)
+        assert roster.status_code == 200
+        assert roster.json()["count"] == 1
+        assert roster.json()["collaborators"][0]["user_id"] == "roster_owner"
+        assert roster.json()["collaborators"][0]["display_name"] == "Emma"
 
-    with client.websocket_connect(f"/ws/documents/{room_id}?user_id=emma&name=Emma") as ws:
-        ws.receive_json()  # room_state
+    assert client.get(roster_url, headers=headers).json()["count"] == 0
 
-        # Now active
-        res1 = client.get(f"/api/v2/documents/{room_id}/collaborators")
-        assert res1.status_code == 200
-        data = res1.json()
-        assert data["count"] == 1
-        assert data["collaborators"][0]["user_id"] == "emma"
-        assert data["collaborators"][0]["display_name"] == "Emma"
 
-    # Disconnected
-    res2 = client.get(f"/api/v2/documents/{room_id}/collaborators")
-    assert res2.status_code == 200
-    assert res2.json()["count"] == 0
+def test_managed_collaboration_requires_document_permissions(monkeypatch):
+    """Only document members can join a managed room and actions require their own roles."""
+    from starlette.websockets import WebSocketDisconnect
+
+    owner_headers = {"X-User-Id": "perm_owner_collab"}
+    viewer_id = "perm_viewer_collab"
+    view_token = auth.create_session_for_user("viewer@example.test", user_id=viewer_id)
+    outsider_token = auth.create_session_for_user("outsider@example.test")
+    created = client.post(
+        "/api/v2/documents",
+        headers=owner_headers,
+        files={"file": ("test.pdf", create_sample_pdf(), "application/pdf")},
+    )
+    assert created.status_code == 201
+    doc_id = created.json()["document"]["id"]
+    base_url = f"/api/v2/documents/{doc_id}"
+    assert (
+        client.post(
+            f"{base_url}/share",
+            headers=owner_headers,
+            json={"user_id": viewer_id, "role": "viewer"},
+        ).status_code
+        == 200
+    )
+    monkeypatch.setenv("ENVIRONMENT", "production")
+
+    viewer_headers = {"Authorization": f"Bearer {view_token}"}
+    outsider_headers = {"Authorization": f"Bearer {outsider_token}"}
+    assert client.get(f"{base_url}/collaborators").status_code == 401
+    assert client.get(f"{base_url}/collaborators", headers=outsider_headers).status_code == 403
+    assert client.get(f"{base_url}/collaborators", headers=viewer_headers).status_code == 200
+
+    requests = {
+        "sync-offline": {"actions": []},
+        "merge-comments": {"commentsUserA": [], "commentsUserB": []},
+    }
+    for route, body in requests.items():
+        assert client.post(f"{base_url}/{route}", json=body).status_code == 401
+        assert (
+            client.post(f"{base_url}/{route}", json=body, headers=outsider_headers).status_code
+            == 403
+        )
+        assert (
+            client.post(f"{base_url}/{route}", json=body, headers=viewer_headers).status_code == 403
+        )
+
+    with pytest.raises(WebSocketDisconnect) as rejected:
+        with client.websocket_connect(f"/ws/documents/{doc_id}", headers=outsider_headers):
+            pytest.fail("An unrelated user joined the room")
+    assert rejected.value.code == 4003
+
+    with client.websocket_connect(f"/ws/documents/{doc_id}", headers=viewer_headers) as ws:
+        assert ws.receive_json()["type"] == "room_state"
+        ws.send_json({"type": "annotation"})
+        with pytest.raises(WebSocketDisconnect) as rejected_action:
+            ws.receive_json()
+        assert rejected_action.value.code == 4003
 
 
 def test_offline_reconciliation_and_comment_merge_endpoints():

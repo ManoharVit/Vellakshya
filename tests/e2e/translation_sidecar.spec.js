@@ -36,8 +36,8 @@ test.describe("Milestone 3: Offline Glossary & Multi-Format Ingestion E2E", () =
     const domainSelect = page.locator("#translateDomain");
     await expect(domainSelect).toBeVisible();
 
-    await expect(page.getByText("Local processing (zero document egress)")).toBeVisible();
-    await expect(page.getByText(/AI providers are disabled/)).toBeVisible();
+    await expect(page.getByText("Deterministic processing on the Vellakshya server")).toBeVisible();
+    await expect(page.getByText(/The server receives the PDF or text you select.*External AI providers are disabled/)).toBeVisible();
     await expect(page.locator("#translateLocalFirst")).toHaveCount(0);
 
     const runBtn = page.locator("#btnRunTranslation");

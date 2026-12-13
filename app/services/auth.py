@@ -14,124 +14,140 @@ import secrets
 import time
 from typing import Any, Optional
 
-# In-memory stores (in production backed by Redis / Postgres)
-_USERS_DB: dict[str, dict[str, Any]] = {}
-_SESSIONS_DB: dict[str, dict[str, Any]] = {}
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
+
+from app.models.db import AuthAccount, AuthSession, SessionLocal, User
+
+# Legacy document and draft stores.
 _DOCUMENTS_DB: dict[str, dict[str, Any]] = {}
 _DRAFTS_DB: dict[str, dict[str, Any]] = {}
 
 SESSION_TTL_SECONDS = 3600
 
 
-def _hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
-    if not salt:
-        salt = secrets.token_hex(16)
-    hashed = hashlib.sha256((password + salt).encode("utf-8")).hexdigest()
-    return hashed, salt
+_password_hasher = PasswordHasher()
+
+
+def bearer_token(authorization: str | None) -> str | None:
+    scheme, _, credential = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return credential.strip() or None
+
+
+def _user_id(email: str) -> str:
+    return f"usr_{hashlib.sha256(email.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def register_user(email: str, password: str, role: str = "viewer") -> dict[str, Any]:
-    """
-    Registers a new user with hashed password and role (defaults to viewer).
-    """
-    email_clean = email.lower().strip()
-    if email_clean in _USERS_DB:
-        raise ValueError("User with this email already exists.")
-
-    hashed_pw, salt = _hash_password(password)
-    user_id = f"usr_{hashlib.sha256(email_clean.encode('utf-8')).hexdigest()[:16]}"
-    user_record = {
-        "id": user_id,
-        "email": email_clean,
-        "password_hash": hashed_pw,
-        "salt": salt,
-        "role": role,
-        "created_at": time.time(),
-    }
-    _USERS_DB[email_clean] = user_record
+    """Register a password-backed user in the managed identity registry."""
+    email_clean = email.strip().lower()
+    if not email_clean or len(email_clean) > 255:
+        raise ValueError("Enter an email address of up to 255 characters.")
+    if not password or len(password) > 1024:
+        raise ValueError("Enter a password of up to 1024 characters.")
+    user_id = _user_id(email_clean)
+    with SessionLocal() as db:
+        if db.scalar(select(User.id).where(User.email == email_clean)) is not None:
+            raise ValueError("User with this email already exists.")
+        db.add(
+            User(
+                id=user_id,
+                email=email_clean,
+                display_name=email_clean,
+                hashed_password=_password_hasher.hash(password),
+                salt="",
+            )
+        )
+        try:
+            db.flush()
+            db.add(AuthAccount(user_id=user_id, role=role))
+            db.commit()
+        except IntegrityError as error:
+            db.rollback()
+            if db.scalar(select(User.id).where(User.email == email_clean)) is not None:
+                raise ValueError("User with this email already exists.") from error
+            raise
     return {"id": user_id, "email": email_clean, "role": role}
 
 
 def login_user(email: str, password: str) -> dict[str, Any]:
-    """
-    Authenticates user and returns an active session token.
-    """
-    email_clean = email.lower().strip()
-    user = _USERS_DB.get(email_clean)
-    if not user:
+    """Verify credentials and issue a database-backed session."""
+    email_clean = email.strip().lower()
+    if not email_clean or len(email_clean) > 255 or not password or len(password) > 1024:
         raise ValueError("Invalid email or password.")
-
-    hashed_input, _ = _hash_password(password, user["salt"])
-    if hashed_input != user["password_hash"]:
+    with SessionLocal() as db:
+        row = db.execute(
+            select(User.id, User.hashed_password, AuthAccount.role)
+            .join(AuthAccount, AuthAccount.user_id == User.id)
+            .where(User.email == email_clean)
+        ).one_or_none()
+    if row is None:
         raise ValueError("Invalid email or password.")
+    user_id, password_hash, role = row
+    try:
+        _password_hasher.verify(password_hash, password)
+    except (VerifyMismatchError, InvalidHashError) as error:
+        raise ValueError("Invalid email or password.") from error
 
-    token = secrets.token_urlsafe(32)
-    user_id = (
-        user.get("id") or f"usr_{hashlib.sha256(email_clean.encode('utf-8')).hexdigest()[:16]}"
-    )
-    session_data = {
-        "token": token,
-        "user_id": user_id,
-        "email": email_clean,
-        "role": user["role"],
-        "created_at": time.time(),
-        "expires_at": time.time() + SESSION_TTL_SECONDS,
-    }
-    _SESSIONS_DB[token] = session_data
+    token = create_session_for_user(email_clean, role, user_id)
     return {
         "token": token,
         "user_id": user_id,
         "email": email_clean,
-        "role": user["role"],
+        "role": role,
         "expires_in": SESSION_TTL_SECONDS,
     }
 
 
-def create_session_for_user(email: str, role: str = "editor", user_id: Optional[str] = None) -> str:
-    """
-    Directly provisions an active, authenticated session token for a given user or test actor.
-    """
+def create_session_for_user(email: str, role: str = "editor", user_id: str | None = None) -> str:
+    """Issue a session for an identity already verified by a trusted caller."""
     token = secrets.token_urlsafe(32)
-    email_clean = email.lower().strip()
-    resolved_id = user_id or f"usr_{hashlib.sha256(email_clean.encode('utf-8')).hexdigest()[:16]}"
-    _SESSIONS_DB[token] = {
-        "token": token,
-        "user_id": resolved_id,
-        "email": email_clean,
-        "role": role,
-        "created_at": time.time(),
-        "expires_at": time.time() + SESSION_TTL_SECONDS,
-    }
+    email_clean = email.strip().lower()
+    now = int(time.time())
+    with SessionLocal() as db:
+        db.execute(delete(AuthSession).where(AuthSession.expires_at <= now))
+        db.add(
+            AuthSession(
+                token_hash=_token_hash(token),
+                user_id=user_id or _user_id(email_clean),
+                email=email_clean,
+                role=role,
+                expires_at=now + SESSION_TTL_SECONDS,
+            )
+        )
+        db.commit()
     return token
 
 
 def logout_user(token: str) -> bool:
-    """
-    Terminates the active session.
-    """
-    if token in _SESSIONS_DB:
-        del _SESSIONS_DB[token]
-        return True
-    return False
+    """Revoke the session for all application instances."""
+    with SessionLocal() as db:
+        revoked = db.execute(
+            delete(AuthSession)
+            .where(AuthSession.token_hash == _token_hash(token))
+            .returning(AuthSession.token_hash)
+        ).scalar_one_or_none()
+        db.commit()
+        return revoked is not None
 
 
-def get_current_user_from_token(token: Optional[str]) -> Optional[dict[str, Any]]:
-    """
-    Retrieves authenticated user details or returns None if invalid/expired.
-    """
-    if not token or token not in _SESSIONS_DB:
+def get_current_user_from_token(token: str | None) -> dict[str, Any] | None:
+    """Read the active session without storing the bearer credential in the database."""
+    if not token:
         return None
-
-    session = _SESSIONS_DB[token]
-    if time.time() > session["expires_at"]:
-        del _SESSIONS_DB[token]
-        return None
-
-    return {
-        "user_id": session.get("user_id"),
-        "email": session["email"],
-        "role": session["role"],
-    }
+    with SessionLocal() as db:
+        session = db.get(AuthSession, _token_hash(token))
+        if session is None or session.expires_at <= int(time.time()):
+            return None
+        return {"user_id": session.user_id, "email": session.email, "role": session.role}
 
 
 def verify_role_permission(role: str, action: str) -> bool:

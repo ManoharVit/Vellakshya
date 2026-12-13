@@ -6,6 +6,7 @@ Comprehensive PDF manipulation matching Adobe Acrobat Pro features with high-fid
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,8 +18,9 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
-from app.core.pdf_upload import check_pdf_upload
+from app.core.pdf_upload import check_pdf_upload, read_upload
 
 try:
     from app.ai.router import router as ai_router
@@ -30,7 +32,7 @@ except (ImportError, ModuleNotFoundError):
     start_workspace_workers = None
 from app.api.collaboration_ws import router as collaboration_ws_router
 from app.api.v2_documents import router as v2_documents_router
-from app.core.config import STATIC_DIR, config
+from app.core.config import STATIC_DIR, browser_origins, config
 from app.services import (
     auth,
     collaboration,
@@ -44,6 +46,9 @@ from app.services import (
     signatures,
 )
 from app.services.queue import queue_instance
+
+logger = logging.getLogger(__name__)
+password_work_slots = anyio.CapacityLimiter(2)
 
 
 @asynccontextmanager
@@ -88,10 +93,9 @@ async def unsupported_pdf_edit(request: Request, error: editor.PdfEditError):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=browser_origins(),
+    allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-User-Id", "X-Workspace-Session"],
 )
 
 
@@ -337,13 +341,13 @@ async def queue_convert_pdf_to_html(
     Enqueues an asynchronous, sandboxed PDF-to-HTML conversion task.
     Offloads heavy/untrusted rendering into an isolated worker boundary.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     check_pdf_upload(pdf_bytes)
 
     task = "html_semantic" if mode == "semantic" else "html_fixed"
-    user = _resolve_user(None, None)
+    user = await _resolve_user(None, None)
     owner_id = user["email"] if user else "anonymous"
     job = await queue_instance.enqueue(
         task=task,
@@ -374,12 +378,12 @@ async def queue_convert_pdf_to_images(
     """
     Enqueues an asynchronous, sandboxed PDF-to-Images ZIP generation task.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     check_pdf_upload(pdf_bytes)
 
-    user = _resolve_user(token, authorization)
+    user = await _resolve_user(token, authorization)
     owner_id = user["email"] if user else "anonymous"
     job = await queue_instance.enqueue(
         task="images_zip",
@@ -414,7 +418,7 @@ async def get_job_status(
         raise HTTPException(status_code=404, detail="Job not found.")
 
     if job.owner_id != "anonymous":
-        user = _resolve_user(token, authorization)
+        user = await _resolve_user(token, authorization)
         if not user:
             raise HTTPException(status_code=401, detail="Authentication required to view this job.")
         if user["email"] != job.owner_id and user.get("role") != "admin":
@@ -438,7 +442,7 @@ async def get_job_result(
         raise HTTPException(status_code=404, detail="Job not found.")
 
     if job.owner_id != "anonymous":
-        user = _resolve_user(token, authorization)
+        user = await _resolve_user(token, authorization)
         if not user:
             raise HTTPException(
                 status_code=401, detail="Authentication required to view this job artifact."
@@ -484,7 +488,7 @@ async def cancel_job(
         raise HTTPException(status_code=404, detail="Job not found.")
 
     if job.owner_id != "anonymous":
-        user = _resolve_user(token, authorization)
+        user = await _resolve_user(token, authorization)
         if not user:
             raise HTTPException(
                 status_code=401, detail="Authentication required to cancel this job."
@@ -507,7 +511,7 @@ async def list_recent_jobs(
     """
     Lists recent worker queue jobs scoped to the authenticated caller.
     """
-    user = _resolve_user(token, authorization)
+    user = await _resolve_user(token, authorization)
     if not user:
         if config.is_prod:
             raise HTTPException(status_code=401, detail="Authentication required to view jobs.")
@@ -539,7 +543,7 @@ async def convert_pdf_to_html(
     Converts uploaded PDF into high-fidelity or semantic responsive HTML.
     Supports Docling (MIT) layout parser and fast heuristic digital path.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     check_pdf_upload(pdf_bytes)
@@ -564,7 +568,7 @@ async def convert_pdf_to_images(
     """
     Renders every PDF page into images bundled in a ZIP archive.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     zip_bytes = converter.pdf_to_images_zip(pdf_bytes, dpi=dpi, img_format=format)
     return Response(
@@ -585,7 +589,7 @@ async def convert_images_to_pdf(
     """
     images_data = []
     for f in files:
-        data = await f.read()
+        data = await read_upload(f)
         if b"%PDF-" in data[:1024]:
             check_pdf_upload(data)
         images_data.append((f.filename or "image.png", data))
@@ -611,7 +615,7 @@ async def convert_pdf_to_markdown(
     """
     Extracts text as structured Markdown via PyMuPDF4LLM ML layout or heuristic block extraction.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     md_content = converter.pdf_to_markdown(pdf_bytes, engine=engine)
     return {"filename": file.filename, "markdown": md_content, "engine_used": engine}
@@ -634,9 +638,9 @@ async def convert_pdf_to_docx(
       1. Primary rule engine: pdf2docx 0.5.13 (flow vs absolute layout).
       2. Pandoc pipeline: Markdown AST -> Pandoc with custom reference.docx template.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
-    ref_bytes = await reference_docx.read() if reference_docx else None
+    ref_bytes = await read_upload(reference_docx) if reference_docx else None
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     try:
         docx_bytes = converter.pdf_to_docx(
@@ -648,8 +652,9 @@ async def convert_pdf_to_docx(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"DOCX conversion failed: {str(e)}")
+    except Exception as error:
+        logger.exception("DOCX conversion failed")
+        raise HTTPException(status_code=500, detail="DOCX conversion failed.") from error
 
     docx_filename = (file.filename or "document.pdf").rsplit(".", 1)[0] + ".docx"
     return Response(
@@ -676,7 +681,7 @@ async def classify_pdf_document(
     Classifies a PDF into 'digital', 'scanned', or 'mixed' with per-page confidence scoring.
     Determines whether OCR or layout analysis is recommended.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     check_pdf_upload(pdf_bytes)
@@ -695,7 +700,7 @@ async def make_pdf_searchable(
     Generates a searchable PDF by recognizing text in scanned pages and embedding
     an invisible text layer while preserving original scanned image fidelity.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     check_pdf_upload(pdf_bytes)
@@ -728,7 +733,7 @@ async def merge_pdf_files(
     """
     Merges multiple PDF documents in given order.
     """
-    pdf_bytes_list = [await f.read() for f in files]
+    pdf_bytes_list = [await read_upload(f) for f in files]
     for pdf_bytes in pdf_bytes_list:
         check_pdf_upload(pdf_bytes)
     merged = organizer.merge_pdfs(pdf_bytes_list)
@@ -750,7 +755,7 @@ async def split_pdf(
     """
     Splits PDF by specified page ranges.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     parts = organizer.split_pdf_by_ranges(pdf_bytes, ranges)
     if not parts:
@@ -789,7 +794,7 @@ async def rotate_pdf_pages(
     """
     Rotates all or selected pages by 90, 180, or 270 degrees.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
@@ -813,7 +818,7 @@ async def delete_pdf_pages(
     """
     Deletes specified pages from the PDF.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     page_list = organizer.parse_page_spec(pages)
     if not page_list:
@@ -824,8 +829,9 @@ async def delete_pdf_pages(
         modified = organizer.delete_pages(pdf_bytes, pages_to_delete=page_list)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to delete pages: {str(e)}")
+    except Exception as error:
+        logger.exception("Failed to delete pages")
+        raise HTTPException(status_code=500, detail="Failed to delete pages.") from error
 
     return Response(
         content=modified,
@@ -844,7 +850,7 @@ async def reorder_pdf_pages(
     """
     Reorders pages based on provided sequence.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     order_list = [int(p.strip()) for p in order.split(",") if p.strip()]
     reordered = organizer.reorder_pages(pdf_bytes, new_order=order_list)
@@ -865,7 +871,7 @@ async def extract_pdf_pages(
     """
     Extracts specified pages into a fresh PDF.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     page_list = organizer.parse_page_spec(pages)
     if not page_list:
@@ -899,7 +905,7 @@ async def crop_pdf_pages(
     Crops specified or all pages using either a bounding box [x0, y0, x1, y1]
     or margin trim distances (top, bottom, left, right in points).
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     cropped = organizer.crop_pages(
@@ -939,7 +945,7 @@ async def add_watermark(
     """
     Adds semi-transparent watermark text across pages.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     watermarked = editor.add_text_watermark(
         pdf_bytes, text=text, opacity=opacity, font_size=font_size, angle=angle
@@ -963,7 +969,7 @@ async def add_page_numbers(
     """
     Adds dynamic page numbering / Bates numbering.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     paginated = editor.add_page_numbers(
         pdf_bytes, position=position, format_pattern=pattern, font_size=font_size
@@ -986,7 +992,7 @@ async def add_header_footer(
     """
     Adds header and footer text across all pages.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     modified = editor.add_header_footer(pdf_bytes, header_text=header, footer_text=footer)
     return Response(
@@ -1006,7 +1012,7 @@ async def highlight_terms(
     """
     Highlights search keywords inside the PDF.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     term_list = [t.strip() for t in terms.split(",") if t.strip()]
     highlighted = editor.highlight_search_terms(pdf_bytes, terms=term_list)
@@ -1067,7 +1073,7 @@ async def replace_pdf_text(
     """
     import json
 
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     page_list = [int(p.strip()) for p in pages.split(",") if p.strip()] if pages else None
     parsed_color = editor.hex_to_rgb(color) if color and color.strip() and color != "auto" else None
@@ -1193,7 +1199,7 @@ async def insert_pdf_text(
     """
     Inserts a custom text box onto the specified page at point coordinates (x, y).
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     rgb_color = editor.hex_to_rgb(color)
     bg_color = (1.0, 1.0, 1.0) if bg_fill else None
@@ -1228,7 +1234,7 @@ async def whiteout_pdf_area(
     """
     Erases and whites out a rectangular region on a specified page.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     modified = editor.whiteout_area(pdf_bytes, page_num=page, x0=x0, y0=y0, x1=x1, y1=y1)
     return Response(
@@ -1256,7 +1262,7 @@ async def encrypt_document(
     """
     Secures PDF with AES-256 standard encryption.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     encrypted = security.encrypt_pdf(
         pdf_bytes,
@@ -1282,7 +1288,7 @@ async def decrypt_document(
     """
     Removes password security from PDF.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     try:
         decrypted = security.decrypt_pdf(pdf_bytes, password=password)
@@ -1306,7 +1312,7 @@ async def redact_document(
     """
     Permanently blacks out and wipes sensitive text streams from the document.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     term_list = [t.strip() for t in terms.split(",") if t.strip()]
     redacted, count = security.redact_text_permanently(pdf_bytes, terms_to_redact=term_list)
@@ -1327,7 +1333,7 @@ async def sanitize_document(
     """
     Strips all metadata, tracking stamps, and annotations to sanitize the PDF.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     sanitized = security.sanitize_document(pdf_bytes)
     return Response(
@@ -1351,7 +1357,7 @@ async def list_form_fields(
     """
     Inspects all interactive AcroForm fields in the PDF.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     fields = forms.get_form_fields(pdf_bytes)
     return {"field_count": len(fields), "fields": fields}
@@ -1365,7 +1371,7 @@ async def fill_form_fields(
     """
     Fills interactive AcroForm fields with provided data dictionary.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     field_data = json.loads(data_json)
     filled = forms.fill_form_fields(pdf_bytes, field_data)
@@ -1390,7 +1396,7 @@ async def inspect_document(
     """
     Provides deep structural analysis: metadata, dimensions, encryption, TOC, fonts, and images.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     info = inspection.inspect_pdf(pdf_bytes)
     return info
@@ -1409,7 +1415,7 @@ async def update_metadata(
     """
     Updates PDF document metadata.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     updates = {
         "title": title,
@@ -1440,7 +1446,7 @@ async def delete_metadata(
     If fields is empty or None, clears all metadata and extended XMP metadata.
     If fields is provided (comma-separated), clears only those specific fields.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     field_list = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
     cleared = inspection.delete_metadata(pdf_bytes, field_list)
@@ -1468,7 +1474,7 @@ async def sign_document(
     """
     Digitally signs a PDF document, affixing visual stamp and cryptographic digest.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     signed_bytes = signatures.sign_pdf(pdf_bytes, signer_name, reason, location)
     return Response(
@@ -1487,7 +1493,7 @@ async def verify_signature(
     """
     Verifies digital signature integrity, detecting any content tampering or modification.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     result = signatures.verify_pdf_signature(pdf_bytes)
     return result
@@ -1503,7 +1509,7 @@ async def merge_concurrent_edits(
     """
     Merges concurrent comments from multiple users without lost updates or duplicate comments.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     comments_a = json.loads(user_a_comments)
     comments_b = json.loads(user_b_comments)
@@ -1529,7 +1535,7 @@ async def sync_offline_actions(
     """
     Replays queued mutations executed on mobile/offline clients upon reconnection.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
     queue = json.loads(actions_queue)
     synced_bytes, summary = collaboration.sync_offline_actions(
@@ -1553,7 +1559,7 @@ async def validate_document_security(
     """
     Validates file against malicious payloads, polyglot headers, oversized files, and embedded scripts.
     """
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     validation_report = security.validate_pdf_security(pdf_bytes, max_size_mb=max_size_mb)
     if not validation_report["safe"]:
         # Return 400 with security details
@@ -1570,66 +1576,55 @@ async def validate_document_security(
 # -------------------------------------------------------------
 
 
-def _resolve_user(
+async def _resolve_user(
     token: Optional[str] = None, authorization: Optional[str] = None
 ) -> Optional[dict[str, Any]]:
-    active_token = token
-    if not active_token and authorization and authorization.startswith("Bearer "):
-        active_token = authorization.split(" ")[1].strip()
+    active_token = token or auth.bearer_token(authorization)
     if active_token:
-        return auth.get_current_user_from_token(active_token)
+        return await run_in_threadpool(auth.get_current_user_from_token, active_token)
     return None
+
+
+async def _read_credentials(request: Request) -> tuple[str, str]:
+    try:
+        data = await request.json()
+    except ValueError:
+        data = dict(await request.form())
+
+    if isinstance(data, dict):
+        email, password = data.get("email"), data.get("password")
+        if (
+            isinstance(email, str)
+            and isinstance(password, str)
+            and email.strip()
+            and password.strip()
+        ):
+            return email.strip(), password.strip()
+    raise HTTPException(status_code=400, detail="Email and password are required.")
 
 
 @app.post("/api/auth/register")
 async def auth_register(request: Request):
-    """
-    Registers a new user account with role locked to 'viewer'.
-    Public self-registration strictly assigns 'viewer' to prevent privilege escalation (F11).
-    """
+    """Public registration always grants the viewer role."""
+    email, password = await _read_credentials(request)
     try:
-        data = await request.json()
-    except Exception:
-        form = await request.form()
-        data = dict(form)
-
-    email = str(data.get("email", "")).strip()
-    password = str(data.get("password", "")).strip()
-    # F11: Public self-registration is locked to 'viewer'; caller-requested roles are ignored
-    role = "viewer"
-
-    if not email or not password:
-        raise HTTPException(status_code=400, detail="Email and password are required.")
-
-    try:
-        res = auth.register_user(email=email, password=password, role=role)
-        return res
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return await anyio.to_thread.run_sync(
+            auth.register_user, email, password, limiter=password_work_slots
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @app.post("/api/auth/login")
 async def auth_login(request: Request):
-    """
-    Logs in a user and returns an active session token.
-    """
+    """Log in and return an active session token."""
+    email, password = await _read_credentials(request)
     try:
-        data = await request.json()
-    except Exception:
-        form = await request.form()
-        data = dict(form)
-
-    email = str(data.get("email", "")).strip()
-    password = str(data.get("password", "")).strip()
-
-    if not email or not password:
-        raise HTTPException(status_code=400, detail="Email and password are required.")
-
-    try:
-        session = auth.login_user(email=email, password=password)
-        return session
-    except ValueError as e:
-        raise HTTPException(status_code=401, detail=str(e))
+        return await anyio.to_thread.run_sync(
+            auth.login_user, email, password, limiter=password_work_slots
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
 
 
 @app.post("/api/auth/logout")
@@ -1641,9 +1636,7 @@ async def auth_logout(
     """
     Logs out a user and invalidates their session.
     """
-    active_token = token
-    if not active_token and authorization and authorization.startswith("Bearer "):
-        active_token = authorization.split(" ")[1].strip()
+    active_token = token or auth.bearer_token(authorization)
     if not active_token:
         try:
             data = await request.json()
@@ -1651,10 +1644,10 @@ async def auth_logout(
         except Exception:
             pass
 
-    if not active_token:
+    if not isinstance(active_token, str) or not active_token:
         raise HTTPException(status_code=400, detail="Session token required.")
 
-    success = auth.logout_user(active_token)
+    success = await run_in_threadpool(auth.logout_user, active_token)
     return {"success": success}
 
 
@@ -1667,11 +1660,11 @@ async def upload_managed_document(
     """
     Uploads and stores a document in the managed document store.
     """
-    user = _resolve_user(token, authorization)
+    user = await _resolve_user(token, authorization)
     if user and not auth.verify_role_permission(user["role"], "upload"):
         raise HTTPException(status_code=403, detail="Role not permitted to upload documents.")
 
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
     check_pdf_upload(pdf_bytes)
@@ -1696,7 +1689,7 @@ async def get_managed_document(
     if not rec:
         raise HTTPException(status_code=404, detail="Document not found or has been deleted.")
 
-    user = _resolve_user(token, authorization)
+    user = await _resolve_user(token, authorization)
 
     # Protect non-anonymous user documents from unauthorized disclosure
     if rec.get("owner") != "anonymous":
@@ -1740,7 +1733,7 @@ async def delete_managed_document(
         raise HTTPException(status_code=404, detail="Document not found or already deleted.")
 
     if rec.get("owner") != "anonymous":
-        user = _resolve_user(token, authorization)
+        user = await _resolve_user(token, authorization)
         if not user:
             raise HTTPException(
                 status_code=401, detail="Authentication required to delete this document."
@@ -1782,7 +1775,7 @@ async def edit_managed_document(
     if not rec:
         raise HTTPException(status_code=404, detail="Document not found or has been deleted.")
 
-    user = _resolve_user(token, authorization)
+    user = await _resolve_user(token, authorization)
     if rec.get("owner") != "anonymous":
         if not user:
             raise HTTPException(
@@ -1797,7 +1790,7 @@ async def edit_managed_document(
     if user and not auth.verify_role_permission(user["role"], "edit"):
         raise HTTPException(status_code=403, detail="Viewer role cannot edit restricted files.")
 
-    new_bytes = await file.read()
+    new_bytes = await read_upload(file)
     check_pdf_upload(new_bytes)
     try:
         updated = auth.update_document_content(doc_id, new_bytes, expected_version=base_version)
@@ -1832,7 +1825,7 @@ async def save_draft_state(request: Request):
 
     auth_header = request.headers.get("authorization")
     token = data.get("token") or request.query_params.get("token")
-    user = _resolve_user(token, auth_header)
+    user = await _resolve_user(token, auth_header)
     owner = user["email"] if user else None
 
     auth.save_session_draft(session_id, draft_state, owner=owner)
@@ -1849,7 +1842,7 @@ async def recover_draft_state(
     """
     Recovers in-progress draft edits for a given session. Enforces user ownership if protected.
     """
-    user = _resolve_user(token, authorization)
+    user = await _resolve_user(token, authorization)
     requester = user["email"] if user else None
     try:
         draft = auth.recover_session_draft(session_id, requester=requester)

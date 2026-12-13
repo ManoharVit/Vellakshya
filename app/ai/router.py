@@ -22,6 +22,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.ai.analytics import analyze_pdf_document, compute_document_analytics
 from app.ai.chunking import extract_chunks_from_pdf_bytes
@@ -63,8 +64,7 @@ from app.ai.translation import (
     SUPPORTED_LANGUAGES,
     execute_document_translation,
 )
-from app.core.config import MAX_UPLOAD_SIZE_BYTES
-from app.core.pdf_upload import check_pdf_upload
+from app.core.pdf_upload import check_pdf_upload, read_upload
 from app.models.db import get_db
 from app.services import auth
 from app.services.multi_format import process_multi_format_document
@@ -101,16 +101,14 @@ def purge_expired_transient_ai_data(max_age_seconds: int = TRANSIENT_AI_TTL_SECO
     return purged
 
 
-def _resolve_ai_actor(
+async def _resolve_ai_actor(
     authorization: Optional[str] = None,
     x_user_id: Optional[str] = None,
     token: Optional[str] = None,
 ) -> Optional[str]:
-    active_token = token
-    if not active_token and authorization and authorization.startswith("Bearer "):
-        active_token = authorization.split(" ", 1)[1].strip()
+    active_token = token or auth.bearer_token(authorization)
     if active_token:
-        user_info = auth.get_current_user_from_token(active_token)
+        user_info = await run_in_threadpool(auth.get_current_user_from_token, active_token)
         if user_info:
             return str(user_info.get("user_id") or user_info.get("email"))
     from app.core.config import is_production
@@ -130,12 +128,8 @@ GroundedResult = TypeVar("GroundedResult", GroundedAnswer, GroundedReport)
 async def _run_grounded(
     operation: Callable[..., GroundedResult], file: UploadFile, *args: Any
 ) -> GroundedResult:
-    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(status_code=413, detail="The PDF exceeds the 30 MiB upload limit.")
     async with _grounded_slots:
-        data = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
-        if len(data) > MAX_UPLOAD_SIZE_BYTES:
-            raise HTTPException(status_code=413, detail="The PDF exceeds the 30 MiB upload limit.")
+        data = await read_upload(file)
         check_pdf_upload(data)
         try:
             return await to_process.run_sync(operation, data, *args, cancellable=True)
@@ -177,15 +171,13 @@ async def ingest_document_for_rag(
     """Extracts text blocks with coordinate metadata, computes embeddings, and stores chunks with tenant ownership."""
     import time
 
-    actor = _resolve_ai_actor(authorization, x_user_id, token)
+    actor = await _resolve_ai_actor(authorization, x_user_id, token)
     owner_id = actor or "demo_user"
 
     if allow_external_ai:
         raise HTTPException(422, "AI and external document processing are disabled.")
 
-    pdf_bytes = await file.read(MAX_UPLOAD_SIZE_BYTES + 1)
-    if len(pdf_bytes) > MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(413, "The PDF exceeds the 30 MiB upload limit.")
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
@@ -259,7 +251,7 @@ async def query_rag_endpoint(
 
     # Enforce tenant isolation when document is bound to an authenticated owner (F05)
     if ai_doc.owner_id != "demo_user":
-        actor = _resolve_ai_actor(authorization, x_user_id, token)
+        actor = await _resolve_ai_actor(authorization, x_user_id, token)
         if not actor:
             raise HTTPException(
                 status_code=401, detail="Authentication required to query this document."
@@ -319,7 +311,7 @@ async def query_rag_stream_endpoint(
         raise HTTPException(status_code=404, detail="Document not found in AI index.")
 
     if ai_doc.owner_id != "demo_user":
-        actor = _resolve_ai_actor(authorization, x_user_id, token)
+        actor = await _resolve_ai_actor(authorization, x_user_id, token)
         if not actor:
             raise HTTPException(
                 status_code=401, detail="Authentication required to query this document."
@@ -363,7 +355,7 @@ async def delete_ai_document_endpoint(
         raise HTTPException(status_code=404, detail="Document not found in AI index.")
 
     if ai_doc.owner_id != "demo_user":
-        actor = _resolve_ai_actor(authorization, x_user_id, token)
+        actor = await _resolve_ai_actor(authorization, x_user_id, token)
         if not actor:
             raise HTTPException(
                 status_code=401,
@@ -386,7 +378,7 @@ async def scan_pii_endpoint(
     """Detects PII locally without sending text to any external cloud provider."""
     import time
 
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
@@ -483,7 +475,7 @@ async def compute_analytics_file_endpoint(
     """Uploads a PDF file directly and computes comprehensive statistical metrics."""
     import time
 
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
@@ -597,7 +589,7 @@ async def summarize_file_endpoint(
     if allow_external_ai:
         raise HTTPException(422, "AI and external document processing are disabled.")
 
-    pdf_bytes = await file.read()
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Empty PDF file.")
 
@@ -643,13 +635,13 @@ async def ingest_multi_format_endpoint(
     db: Session = Depends(get_db),
 ) -> MultiFormatIngestResponse:
     """Ingests multi-format documents, converts them to high-fidelity PDF, and indexes chunks."""
-    actor = _resolve_ai_actor(authorization, x_user_id, token)
+    actor = await _resolve_ai_actor(authorization, x_user_id, token)
     owner_id = actor or "demo_user"
 
     if allow_external_ai:
         raise HTTPException(422, "AI and external document processing are disabled.")
 
-    file_bytes = await file.read()
+    file_bytes = await read_upload(file)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
@@ -678,7 +670,7 @@ async def download_ingested_pdf_endpoint(
     """Returns the synthesized or ingested viewable PDF bytes."""
     indexed = db.get(AIDocument, document_id)
     if indexed is not None and indexed.owner_id != "demo_user":
-        actor = _resolve_ai_actor(authorization, x_user_id, token)
+        actor = await _resolve_ai_actor(authorization, x_user_id, token)
         if actor != indexed.owner_id:
             raise HTTPException(404, "Document PDF stream not found or expired.")
     purge_expired_transient_ai_data()
@@ -718,7 +710,7 @@ async def translate_text_endpoint(
     if req.document_id:
         ai_doc = db.query(AIDocument).filter_by(id=req.document_id).first()
         if ai_doc and ai_doc.owner_id != "demo_user":
-            actor = _resolve_ai_actor(authorization, x_user_id, token)
+            actor = await _resolve_ai_actor(authorization, x_user_id, token)
             if not actor:
                 raise HTTPException(
                     status_code=401, detail="Authentication required to translate this document."
@@ -756,7 +748,7 @@ async def translate_file_endpoint(
     if allow_external_ai:
         raise HTTPException(422, "AI and external document processing are disabled.")
 
-    file_bytes = await file.read()
+    file_bytes = await read_upload(file)
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Empty uploaded file.")
 

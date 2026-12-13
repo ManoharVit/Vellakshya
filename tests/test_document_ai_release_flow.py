@@ -418,7 +418,7 @@ def test_upload_rejects_invalid_sessions_and_oversized_content(monkeypatch, data
     from app.ai import workspace_documents as workspace
 
     if size is None:
-        monkeypatch.setattr(workspace, "MAX_UPLOAD_SIZE_BYTES", 16)
+        monkeypatch.setattr("app.core.pdf_upload.MAX_UPLOAD_SIZE_BYTES", 16)
     with pytest.raises(HTTPException) as result:
         workspace.upload_pdf(UploadFile(BytesIO(data), size=size, filename="sample.pdf"), "7" * 64)
     assert result.value.status_code == status

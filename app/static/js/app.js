@@ -8680,9 +8680,9 @@ function renderTranslateTool() {
     <div class="panel-section">
       <div class="section-label">Privacy &amp; Security</div>
       <div style="font-size: 12px; color: var(--text-secondary);">
-        <strong style="color: var(--text-main);">Local processing (zero document egress)</strong>
+        <strong style="color: var(--text-main);">Deterministic processing on the Vellakshya server</strong>
         <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">
-          Applies deterministic local phrase rules and curated terminology only. Unmatched text remains unchanged. This is not semantic translation; AI providers are disabled.
+          The server receives the PDF or text you select and applies curated glossary rules. Text without a glossary match stays as written. External AI providers are disabled.
         </p>
       </div>
     </div>

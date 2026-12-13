@@ -29,8 +29,7 @@ from app.ai.grounded import (
 )
 from app.ai.prepared_pdf import ReportDepth, answer_prepared, prepare_pdf, report_prepared
 from app.ai.telemetry import timed_stage
-from app.core.config import MAX_UPLOAD_SIZE_BYTES
-from app.core.pdf_upload import check_pdf_upload
+from app.core.pdf_upload import check_pdf_upload, read_upload_sync
 from app.models.db import Base, SessionLocal
 
 router = APIRouter(prefix="/api/ai/workspace-documents", tags=["PDF workspace"])
@@ -160,11 +159,7 @@ def _lookup(doc_id: str, owner: str, *columns: str) -> WorkspaceDocument:
 @router.post("", status_code=202, response_model=DocumentStatus)
 def upload_pdf(file: Annotated[UploadFile, File()], session: WorkspaceSession) -> DocumentStatus:
     owner = _owner(session)
-    if file.size is not None and file.size > MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(413, "The PDF exceeds the 30 MiB upload limit.")
-    data = file.file.read(MAX_UPLOAD_SIZE_BYTES + 1)
-    if len(data) > MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(413, "The PDF exceeds the 30 MiB upload limit.")
+    data = read_upload_sync(file)
     if b"%PDF-" not in data[:1024]:
         raise HTTPException(422, "Upload a readable PDF.")
     check_pdf_upload(data)

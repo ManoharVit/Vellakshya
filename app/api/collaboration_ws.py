@@ -9,30 +9,59 @@ from __future__ import annotations
 import secrets
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from app.core.config import config
-from app.models.db import Document, get_db
+from app.api.identity import get_current_actor
+from app.core.config import browser_origins, config
+from app.models.db import Document, DocumentVersion, SessionLocal, get_db
 from app.services import auth
 from app.services.collaboration import (
     collaboration_manager,
     merge_concurrent_comments,
     sync_offline_actions,
 )
-from app.services.storage import storage_instance
+from app.services.document_service import DocumentService, PermissionDeniedError
+from app.services.storage import ObjectNotFoundError, storage_instance
 
 router = APIRouter(tags=["Real-Time Collaboration & WebSockets"])
 
-ALLOWED_WS_ORIGIN_PATTERNS = (
-    "localhost",
-    "127.0.0.1",
-    "testserver",
-    "vellakshya",
-    "web.app",
-    "run.app",
-)
+
+def _document_access(db: Session, doc_id: str, actor_id: str, role: str) -> Document:
+    try:
+        DocumentService.check_permission(db, doc_id, actor_id, required_role=role)
+    except PermissionDeniedError as error:
+        raise HTTPException(403, "Insufficient document permission.") from error
+
+    doc = db.query(Document).filter_by(id=doc_id, status="active").first()
+    if doc is None:
+        raise HTTPException(404, "Document not found.")
+    return doc
+
+
+def _active_pdf(db: Session, doc: Document) -> bytes:
+    version = (
+        db.query(DocumentVersion)
+        .filter_by(document_id=doc.id, version_no=doc.current_version)
+        .first()
+    )
+    if version is None:
+        raise HTTPException(404, "Document has no active version.")
+    try:
+        return storage_instance.get_object(version.object_key)
+    except ObjectNotFoundError as error:
+        raise HTTPException(404, "Stored document version not found.") from error
+
+
+def _websocket_actor(token: str | None, doc_id: str, role: str) -> str | None:
+    user = auth.get_current_user_from_token(token)
+    if user is None:
+        return None
+    with SessionLocal() as db:
+        _document_access(db, doc_id, user["user_id"], role)
+    return user["user_id"]
 
 
 class OfflineSyncRequest(BaseModel):
@@ -61,35 +90,36 @@ async def websocket_document_collaboration(
     Real-time bi-directional WebSocket gateway for collaborative document viewing.
     Validates Origin header and authenticates participant session.
     """
-    # 1. Validate Origin header
     origin = websocket.headers.get("origin")
-    if origin:
-        if not any(pat in origin.lower() for pat in ALLOWED_WS_ORIGIN_PATTERNS):
-            await websocket.close(code=4003, reason="Forbidden Origin")
-            return
-
-    # 2. Authenticate session
-    authenticated_actor = None
-    if token:
-        user_info = auth.get_current_user_from_token(token)
-        if user_info:
-            authenticated_actor = str(user_info.get("user_id") or user_info.get("email"))
-
-    if not authenticated_actor and user_id:
-        if config.is_prod:
-            await websocket.close(code=4001, reason="Authentication token required in production")
-            return
-        authenticated_actor = user_id
-
-    if not authenticated_actor and config.is_prod:
-        await websocket.close(code=4001, reason="Authentication required")
+    if origin and origin not in browser_origins():
+        await websocket.close(code=4003, reason="Forbidden Origin")
         return
 
+    session_token = auth.bearer_token(websocket.headers.get("authorization")) or token
+    local_demo = (
+        not config.is_prod
+        and not session_token
+        and (doc_id == "workspace_default" or doc_id.startswith("local-demo:"))
+    )
+    if local_demo:
+        assigned_user_id = user_id or f"user_{secrets.token_hex(4)}"
+    else:
+        try:
+            authenticated_actor = await run_in_threadpool(
+                _websocket_actor, session_token, doc_id, "viewer"
+            )
+        except HTTPException:
+            await websocket.close(code=4003, reason="Forbidden Document")
+            return
+        if authenticated_actor is None:
+            await websocket.close(code=4001, reason="Authentication required")
+            return
+        assigned_user_id = authenticated_actor
+
     await websocket.accept()
-    assigned_user_id = authenticated_actor or user_id or f"user_{secrets.token_hex(4)}"
     assigned_name = name or f"Collaborator {assigned_user_id[-4:].upper()}"
 
-    presence = await collaboration_manager.join_room(
+    await collaboration_manager.join_room(
         doc_id=doc_id,
         websocket=websocket,
         user_id=assigned_user_id,
@@ -100,18 +130,45 @@ async def websocket_document_collaboration(
     try:
         while True:
             data = await websocket.receive_json()
+            if not isinstance(data, dict):
+                await websocket.close(code=1008, reason="Invalid collaboration message")
+                break
+            if not local_demo:
+                message_type = data.get("type")
+                required_role = (
+                    "reviewer"
+                    if message_type == "comment"
+                    else "editor"
+                    if message_type == "annotation"
+                    else "viewer"
+                )
+                try:
+                    current_actor = await run_in_threadpool(
+                        _websocket_actor, session_token, doc_id, required_role
+                    )
+                except HTTPException:
+                    await websocket.close(code=4003, reason="Forbidden Document Operation")
+                    break
+                if not current_actor:
+                    await websocket.close(code=4001, reason="Authentication required")
+                    break
             await collaboration_manager.handle_client_message(doc_id, websocket, data)
     except WebSocketDisconnect:
-        await collaboration_manager.leave_room(doc_id, websocket)
-    except Exception:
+        pass
+    finally:
         await collaboration_manager.leave_room(doc_id, websocket)
 
 
 @router.get("/api/v2/documents/{doc_id}/collaborators")
-async def get_active_collaborators(doc_id: str):
+async def get_active_collaborators(
+    doc_id: str,
+    actor_id: str = Depends(get_current_actor),
+    db: Session = Depends(get_db),
+):
     """
     Returns live list of active users currently viewing and collaborating on the document.
     """
+    await run_in_threadpool(_document_access, db, doc_id, actor_id, "viewer")
     active_users = collaboration_manager.get_active_users(doc_id)
     return {
         "document_id": doc_id,
@@ -121,27 +178,18 @@ async def get_active_collaborators(doc_id: str):
 
 
 @router.post("/api/v2/documents/{doc_id}/sync-offline")
-async def sync_offline_mutations(
+def sync_offline_mutations(
     doc_id: str,
     sync_req: OfflineSyncRequest,
-    x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
     Reconciles queued actions performed during temporary network disconnects or mobile sessions.
     """
-    doc = db.query(Document).filter_by(id=doc_id).first()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
-
-    # Read active version
-    active_ver = doc.versions[-1] if doc.versions else None
-    if not active_ver:
-        raise HTTPException(status_code=404, detail="Document has no active versions.")
-
-    pdf_bytes = storage_instance.get_object(active_ver.object_key)
-    out_bytes, summary = sync_offline_actions(
-        pdf_bytes=pdf_bytes,
+    doc = _document_access(db, doc_id, actor_id, "editor")
+    _, summary = sync_offline_actions(
+        pdf_bytes=_active_pdf(db, doc),
         offline_actions_queue=sync_req.actions,
         current_version=doc.current_version,
     )
@@ -155,25 +203,18 @@ async def sync_offline_mutations(
 
 
 @router.post("/api/v2/documents/{doc_id}/merge-comments")
-async def merge_concurrent_user_comments(
+def merge_concurrent_user_comments(
     doc_id: str,
     merge_req: MergeCommentsRequest,
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
     Non-destructive merge of two diverging concurrent comment sets with deduplication.
     """
-    doc = db.query(Document).filter_by(id=doc_id).first()
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found.")
-
-    active_ver = doc.versions[-1] if doc.versions else None
-    if not active_ver:
-        raise HTTPException(status_code=404, detail="Document has no active versions.")
-
-    pdf_bytes = storage_instance.get_object(active_ver.object_key)
-    out_bytes, summary = merge_concurrent_comments(
-        pdf_bytes=pdf_bytes,
+    doc = _document_access(db, doc_id, actor_id, "reviewer")
+    _, summary = merge_concurrent_comments(
+        pdf_bytes=_active_pdf(db, doc),
         comments_user_a=merge_req.commentsUserA,
         comments_user_b=merge_req.commentsUserB,
         base_version=merge_req.baseVersion,

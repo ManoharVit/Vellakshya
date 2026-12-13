@@ -14,7 +14,6 @@ from fastapi import (
     Depends,
     File,
     Form,
-    Header,
     HTTPException,
     Query,
     Response,
@@ -23,8 +22,9 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.api.identity import get_current_actor
 from app.core.config import config
-from app.core.pdf_upload import check_pdf_upload
+from app.core.pdf_upload import check_pdf_upload, read_upload
 from app.models.db import (
     Document,
     DocumentOperation,
@@ -33,7 +33,7 @@ from app.models.db import (
     get_db,
     init_db,
 )
-from app.services import auth, editor, organizer
+from app.services import editor, organizer
 from app.services.document_service import (
     DocumentNotFoundError,
     DocumentService,
@@ -139,49 +139,6 @@ class CreateCommentRequest(BaseModel):
         return self.parentCommentId or self.parent_comment_id
 
 
-def _get_current_actor(
-    authorization: Optional[str] = Header(None),
-    x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
-) -> str:
-    """
-    Derives authenticated actor ID from verified Bearer token or authenticated session.
-    Anonymous requests and unverified headers are strictly rejected with HTTP 401.
-    """
-    token = None
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ", 1)[1].strip()
-
-    # 1. Bearer token provided: verify cryptographically / via session store
-    if token:
-        user_info = auth.get_current_user_from_token(token)
-        if not user_info:
-            raise HTTPException(status_code=401, detail="Invalid or expired Bearer session token.")
-        actor_id = str(user_info.get("user_id") or user_info.get("email"))
-        # If client also passed X-User-Id, ensure it matches authenticated actor (anti-impersonation)
-        if x_user_id and x_user_id != actor_id and user_info.get("role") != "admin":
-            raise HTTPException(
-                status_code=403,
-                detail=f"Impersonation rejected: Token identity {actor_id} does not match requested X-User-Id {x_user_id}.",
-            )
-        return actor_id
-
-    # 2. X-User-Id provided without Bearer token
-    if x_user_id:
-        if config.is_prod:
-            raise HTTPException(
-                status_code=401,
-                detail="Header-based authentication (X-User-Id) is forbidden in production; supply a Bearer session token.",
-            )
-        # Non-production test/development environment
-        return x_user_id
-
-    # 3. Anonymous / No identity provided: strictly reject
-    raise HTTPException(
-        status_code=401,
-        detail="Authentication required: No identity token provided. Pass Authorization: Bearer <token>.",
-    )
-
-
 def _ensure_user_exists(db: Session, user_id: str):
     user = db.query(User).filter_by(id=user_id).first()
     if not user:
@@ -207,7 +164,7 @@ def _ensure_user_exists(db: Session, user_id: str):
 
 @router.get("/documents")
 async def list_documents(
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -236,15 +193,13 @@ async def list_documents(
 async def create_document_direct(
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
     Creates a new managed document and initializes Version 1 with signed integrity manifest.
     """
-    pdf_bytes = await file.read()
-    if len(pdf_bytes) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Payload Too Large: File exceeds 50MB limit.")
+    pdf_bytes = await read_upload(file)
     if not pdf_bytes.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF.")
 
@@ -295,7 +250,7 @@ async def create_document_direct(
 async def get_upload_url(
     doc_id: str,
     filename: str = Query("document.pdf"),
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -328,7 +283,7 @@ async def get_upload_url(
 @router.get("/documents/{doc_id}")
 async def get_document(
     doc_id: str,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -360,7 +315,7 @@ async def get_document(
 @router.delete("/documents/{doc_id}")
 async def delete_document(
     doc_id: str,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -380,7 +335,7 @@ async def delete_document(
 @router.get("/documents/{doc_id}/versions")
 async def list_versions(
     doc_id: str,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -421,7 +376,7 @@ async def list_versions(
 async def get_version(
     doc_id: str,
     version_no: int,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -460,7 +415,7 @@ async def get_version(
 async def execute_operation(
     doc_id: str,
     op_req: DocumentOperationRequest,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -610,7 +565,7 @@ async def execute_operation(
 async def verify_integrity(
     doc_id: str,
     version: Optional[int] = Query(None, description="Version number to verify (default: current)"),
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -634,7 +589,7 @@ async def verify_integrity(
 async def share_document(
     doc_id: str,
     share_req: ShareDocumentRequest,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -666,7 +621,7 @@ async def share_document(
 @router.get("/documents/{doc_id}/comments")
 async def list_comments(
     doc_id: str,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -709,7 +664,7 @@ async def list_comments(
 async def create_comment(
     doc_id: str,
     comment_req: CreateCommentRequest,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -748,7 +703,7 @@ async def create_comment(
 async def generate_export_download(
     doc_id: str,
     version: Optional[int] = Query(None, description="Version number to export (default: current)"),
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """
@@ -784,7 +739,7 @@ async def generate_export_download(
 @router.get("/documents/{doc_id}/audit")
 async def get_audit_trail(
     doc_id: str,
-    actor_id: str = Depends(_get_current_actor),
+    actor_id: str = Depends(get_current_actor),
     db: Session = Depends(get_db),
 ):
     """

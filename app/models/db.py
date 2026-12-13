@@ -55,6 +55,23 @@ class User(Base):
     )
 
 
+class AuthAccount(Base):
+    __tablename__ = "auth_accounts"
+
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    role = Column(String(32), nullable=False)
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+
+    token_hash = Column(String(64), primary_key=True)
+    user_id = Column(String(36), nullable=False)
+    email = Column(String(255), nullable=False)
+    role = Column(String(32), nullable=False)
+    expires_at = Column(BigInteger, index=True, nullable=False)
+
+
 class Document(Base):
     __tablename__ = "documents"
 

@@ -6,7 +6,7 @@ Vellakshya is a browser-based workstation for editing, organizing, converting, a
 
 ## Getting started
 
-1. Open a PDF or load a synthetic sample invoice first. Each uploaded PDF can contain up to **25 pages**. For a longer document, split it into smaller PDFs before uploading.
+1. Open a PDF or load a synthetic sample invoice first. Uploads are limited to **30 MiB per file**. Each PDF can contain up to **25 pages**. For a longer document, split it into smaller PDFs before uploading. The hosting platform can impose a separate request-wide limit when you upload several files together.
 2. Use the page rail to select a page. Choose an editing, organization, conversion, or protection tool from the sidebar and review its output in the preview.
 3. Open **PDF Analysis** to ask about the current PDF or summarize a page range. Questions become available after indexing, while the default summary may still be processing. Check the cited passage before relying on an answer.
 4. Open **Offline Language Tools** to apply a curated glossary and compare source and result side by side. Export the document when you finish editing.
@@ -17,7 +17,7 @@ Supported browser operations can use the PDF already loaded into the workspace. 
 
 Document analysis, summarization, and glossary matching use deterministic code in the application. They do not use OpenAI, Gemini, Ollama, or any other model provider. API requests that opt in to external AI with `allow_external_ai=true` are rejected. The glossary’s **Offline** label describes its rules and resources. In the hosted app, the glossary request still goes to the Vellakshya server.
 
-The PDF Analysis workspace uses an opaque session identifier to scope uploaded documents, prepared evidence, and cached answers. The workspace upload endpoint also enforces a **30 MiB** file limit. The analysis worker clears its stored PDF bytes after preparing the evidence. Workspace records have a one-hour expiry and can also be deleted through the workspace API. These retention details apply to PDF Analysis, while versioned documents have a separate storage path.
+The PDF Analysis workspace uses an opaque session identifier to scope uploaded documents, prepared evidence, and cached answers. The analysis worker clears its stored PDF bytes after preparing the evidence. Workspace records have a one-hour expiry and can also be deleted through the workspace API. These retention details apply to PDF Analysis, while versioned documents have a separate storage path.
 
 ## Platform capabilities
 
@@ -46,7 +46,7 @@ The PDF Analysis workspace uses an opaque session identifier to scope uploaded d
 - **Encryption and forms.** Apply AES-256 PDF password protection and selected permission flags. Inspect and fill supported PDF form fields, inspect document metadata, or remove metadata.
 - **PDF signature badges.** The signature panel stamps a visible badge and embeds a SHA-256 content digest for the app’s verification tool. Versioned document integrity uses a separate Ed25519 manifest.
 - **Version history and auditing.** The versioned API stores document versions, records operations, and verifies stored content against hashes and signed manifests. It also supports sharing, threaded comments, and audit history. The workspace exposes undo and redo for supported edits.
-- **Collaboration.** WebSocket rooms provide presence and editing-related events. The collaboration endpoint requires an authentication token in production.
+- **Collaboration.** WebSocket rooms provide presence and editing-related events. Managed-document collaboration requires an authenticated actor and document permission. Viewers can see presence, reviewers can reconcile comments, and editors can replay offline edits.
 
 ## System architecture
 
@@ -94,7 +94,7 @@ The workspace uses bundled JavaScript, PDF.js, and a PDF rendering worker to dis
 
 ### Persistence and integrity
 
-[SQLAlchemy](app/models/db.py) uses a file-backed SQLite database by default. Set `DATABASE_URL` to use PostgreSQL, including a shared database for deployments that need workspace state across instances. The development Compose stack and backend CI use PostgreSQL with the `pgvector` extension available. The prepared PDF workspace stores its evidence and deterministic vectors with the document record.
+[SQLAlchemy](app/models/db.py) uses a file-backed SQLite database by default. Set `DATABASE_URL` to a shared PostgreSQL database for persistent accounts, sessions, and workspace state across Cloud Run instances. Accounts and sessions previously held only in memory disappear on restart. Users of those accounts must register again and sign in. The development Compose stack and backend CI use PostgreSQL with the `pgvector` extension available. The prepared PDF workspace stores its evidence and deterministic vectors with the document record.
 
 The conversion queue uses Valkey or Redis when configured and reachable, and otherwise falls back to in-process Fakeredis. [Versioned document bytes](app/services/storage.py) are stored separately from relational metadata in a file-backed object store. Version manifests use Ed25519 signatures; audit events use a hash chain; time-limited storage links use HMAC-SHA256. See [the signing implementation](app/services/signatures.py) and [versioned document service](app/services/document_service.py).
 

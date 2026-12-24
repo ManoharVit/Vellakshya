@@ -3042,6 +3042,43 @@ function downloadBlob(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
+async function savePdf(blob, filename) {
+  if (typeof window.showSaveFilePicker !== "function") {
+    downloadBlob(blob, filename);
+    showNotification(`Downloaded "${filename}"`, "success", 3000);
+    return;
+  }
+
+  if (navigator.userActivation?.isActive === false) {
+    const saveButton = document.createElement("button");
+    saveButton.type = "button";
+    saveButton.className = "btn-primary";
+    saveButton.textContent = "Save PDF";
+    saveButton.addEventListener("click", () => savePdf(blob, filename));
+    workspaceActions.replaceChildren(saveButton);
+    showNotification("PDF ready. Select Save PDF to choose a location.");
+    return;
+  }
+
+  let file;
+  let writable;
+  try {
+    file = await window.showSaveFilePicker({
+      suggestedName: filename,
+      types: [{ description: "PDF document", accept: { "application/pdf": [".pdf"] } }],
+    });
+    writable = await file.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    showNotification(`Saved "${file.name}"`, "success", 3000);
+  } catch (error) {
+    if (writable) await writable.abort().catch(() => {});
+    if (file || error.name !== "AbortError") {
+      showNotification(`Could not save "${filename}": ${error.message}`, "error");
+    }
+  }
+}
+
 function downloadCurrentPdf() {
   const docBlob = state.currentPdfBlob || state.currentPdfFile;
   if (!docBlob) {
@@ -3049,8 +3086,7 @@ function downloadCurrentPdf() {
     return;
   }
   const downloadName = getVersionedFilename("pdf");
-  downloadBlob(docBlob, downloadName);
-  showNotification(`Downloaded "${downloadName}"`, "success", 3000);
+  return savePdf(docBlob, downloadName);
 }
 
 async function exportToHtml(mode = "fixed") {
@@ -4172,7 +4208,7 @@ function renderMergeTool() {
     showAppToast(`Merged ${state.multiFiles.length} PDF files successfully!`, "success");
     renderWorkflowStepper(toolConfigPanel, ["Select Files", "Verify Order", "Merged PDF"], 2);
     workspaceActions.innerHTML = `<button class="btn-primary" id="btnDlMerged">⬇️ Download Merged PDF</button>`;
-    document.getElementById("btnDlMerged").onclick = () => downloadBlob(blob, mergeName);
+    document.getElementById("btnDlMerged").onclick = () => savePdf(blob, mergeName);
   });
 }
 
@@ -4237,8 +4273,12 @@ function renderSplitTool() {
     const baseName = state.currentPdfFile ? state.currentPdfFile.name.replace(/\.[^/.]+$/, "") : "document";
     const cleanRanges = ranges.replace(/\s+/g, "").replace(/,/g, "_");
     const splitName = isZip ? `${baseName}_split_pages.zip` : `${baseName}_split_p${cleanRanges || "1"}.pdf`;
-    downloadBlob(blob, splitName);
-    showAppToast(`Split complete! Downloaded ${splitName}`, "success");
+    if (isZip) {
+      downloadBlob(blob, splitName);
+      showAppToast(`Split complete! Downloaded ${splitName}`, "success");
+    } else {
+      await savePdf(blob, splitName);
+    }
     renderWorkflowStepper(toolConfigPanel, ["Upload PDF", "Set Ranges", "Download Split"], 2);
   });
 }
@@ -4877,9 +4917,9 @@ function renderExtractTool() {
     const cleanPages = pages.replace(/\s+/g, "").replace(/,/g, "_");
     const extractName = `${baseName}_extracted_p${cleanPages || "pages"}.pdf`;
     setPreviewContent(blob, "application/pdf", extractName);
-    showAppToast(`Extracted pages successfully! Downloaded ${extractName}`, "success");
+    showAppToast("Extracted pages successfully.", "success");
     workspaceActions.innerHTML = `<button class="btn-primary" id="btnDlExtract">⬇️ Download Extracted PDF</button>`;
-    document.getElementById("btnDlExtract").onclick = () => downloadBlob(blob, extractName);
+    document.getElementById("btnDlExtract").onclick = () => savePdf(blob, extractName);
   });
 }
 
@@ -6039,8 +6079,7 @@ function renderEncryptTool() {
     const blob = await res.blob();
     const baseName = state.currentPdfFile ? state.currentPdfFile.name.replace(/\.[^/.]+$/, "") : "document";
     const encName = `${baseName}_encrypted.pdf`;
-    downloadBlob(blob, encName);
-    showAppToast(`PDF encrypted successfully. Downloaded as ${encName}.`, "success");
+    await savePdf(blob, encName);
   });
 }
 
@@ -6275,7 +6314,7 @@ function renderFormsTool() {
     const baseName = state.currentPdfFile ? state.currentPdfFile.name.replace(/\.[^/.]+$/, "") : "document";
     const filledName = `${baseName}_filled.pdf`;
     setPreviewContent(blob, "application/pdf", filledName);
-    downloadBlob(blob, filledName);
+    await savePdf(blob, filledName);
   };
 
   document.getElementById("btnExportJson").onclick = () => {
@@ -6386,7 +6425,7 @@ function renderImagesToPdfTool() {
     setPreviewContent(blob, "application/pdf", combinedName);
     showAppToast(`Converted ${state.multiFiles.length} images into PDF successfully!`, "success");
     workspaceActions.innerHTML = `<button class="btn-primary" id="btnDlI2p">⬇️ Download PDF</button>`;
-    document.getElementById("btnDlI2p").onclick = () => downloadBlob(blob, combinedName);
+    document.getElementById("btnDlI2p").onclick = () => savePdf(blob, combinedName);
   });
 }
 
@@ -7391,7 +7430,7 @@ function downloadVersion(versionNum) {
   const rev = state.versionHistory.find((entry) => entry.version === versionNum);
   if (!rev) return;
   const baseName = getCleanBaseName(state.originalPdfFile.name);
-  downloadBlob(rev.blob, `${baseName}_v${versionNum}.pdf`);
+  return savePdf(rev.blob, `${baseName}_v${versionNum}.pdf`);
 }
 
 function updateVersionDrawerUI() {

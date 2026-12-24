@@ -1,0 +1,35 @@
+name: Documentation improvement
+description: Report a missing step or an inaccurate example
+title: "[Docs] "
+labels: ["documentation"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: "File path or link"
+      description: "Include the section heading if possible."
+      placeholder: "README.md, Local development"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Where did you get stuck?"
+      description: "Identify the missing or incorrect step. Include the command and error if relevant."
+    validations:
+      required: true
+  - type: textarea
+    id: improvement
+    attributes:
+      label: "What should the reader see instead?"
+      description: "Describe the expected result or suggest corrected wording."
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for duplicates
+          required: true
+        - label: I would like to work on this change

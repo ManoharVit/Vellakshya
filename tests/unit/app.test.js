@@ -1,4 +1,28 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import vm from 'node:vm';
 import { describe, it, expect } from 'vitest';
+
+function loadParsePageSpecClient() {
+  const source = readFileSync(resolve(process.cwd(), 'app/static/js/app.js'), 'utf8');
+  const start = source.indexOf('function parsePageSpecClient(');
+  if (start === -1) throw new Error('parsePageSpecClient not found');
+  const braceStart = source.indexOf('{', start);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    else if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  const fnCode = source.slice(start, end);
+  return vm.runInNewContext(`(${fnCode})`);
+}
 
 /**
  * Unit tests for client-side document processing, geometry, and color utilities.
@@ -61,5 +85,25 @@ describe('Color Translation and Bitmask Normalization', () => {
     expect(Boolean(testPerms & PERM_MODIFY)).toBe(false);
     expect(Boolean(testPerms & PERM_COPY)).toBe(false);
     expect(Boolean(testPerms & PERM_ANNOTATE)).toBe(true);
+  });
+});
+
+describe('Page range parsing (parsePageSpecClient)', () => {
+  const parsePageSpecClient = loadParsePageSpecClient();
+
+  it('accepts spaces around hyphens as valid page ranges', () => {
+    expect(parsePageSpecClient('1 - 3', 5)).toMatchObject({ valid: true, pages: [1, 2, 3] });
+    expect(parsePageSpecClient('1- 3', 5)).toMatchObject({ valid: true, pages: [1, 2, 3] });
+    expect(parsePageSpecClient('1 -3', 5)).toMatchObject({ valid: true, pages: [1, 2, 3] });
+  });
+
+  it('keeps comma-separated lists and spaced ranges working together', () => {
+    expect(parsePageSpecClient('1, 3 - 5, 7', 8)).toMatchObject({ valid: true, pages: [1, 3, 4, 5, 7] });
+    expect(parsePageSpecClient('1 - 3, 5', 6)).toMatchObject({ valid: true, pages: [1, 2, 3, 5] });
+  });
+
+  it('rejects malformed double-hyphen ranges', () => {
+    expect(parsePageSpecClient('1--3', 5).valid).toBe(false);
+    expect(parsePageSpecClient('1 - - 3', 5).valid).toBe(false);
   });
 });

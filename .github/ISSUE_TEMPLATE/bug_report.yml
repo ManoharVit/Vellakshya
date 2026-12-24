@@ -1,0 +1,59 @@
+name: Bug report
+description: Report unexpected behavior in a Vellakshya tool
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: tool
+    attributes:
+      label: "Which tool did you use?"
+      description: "Name the action and whether you used the hosted app or a local copy."
+      placeholder: "Crop Pages on a local copy"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "How can we reproduce it?"
+      description: "Include the input, page range and settings. Mention if the API was unavailable."
+      placeholder: "1. Open a three-page PDF.\n2. Go offline and select page 2.\n3. Trim 12 points from the left and reopen the output."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "What did you expect?"
+      placeholder: "Only page 2 should have a smaller crop box."
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "What happened?"
+      description: "For an export, check the saved file as well as the preview."
+      placeholder: "All three pages changed."
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: "Operating system and browser"
+      description: "Include versions if known."
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: "Screenshots or error messages"
+      description: "Use synthetic documents. Remove names, credentials and private content before attaching files."
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for duplicates
+          required: true
+        - label: I removed sensitive information from this report and any attachments
+          required: true

@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a change to a document workflow
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: "What are you trying to do?"
+      description: "Tell us which tool you use and where you get stuck."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: "What would you change?"
+      description: "Describe how someone would use the feature."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "How could we verify it?"
+      description: "Give a sample input, the action and the output you expect."
+      placeholder: "For a five-page PDF, exporting pages 2 and 4 as PNG should produce a ZIP with two images numbered 2 and 4."
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "What else have you tried?"
+      description: "Describe any workaround and its limits."
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for duplicates
+          required: true
+        - label: I would like to work on this change

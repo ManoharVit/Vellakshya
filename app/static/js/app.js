@@ -8768,8 +8768,13 @@ function renderTranslateTool() {
     const tgtLang = document.getElementById("translateTargetLang")?.value || "es";
     const domain = document.getElementById("translateDomain")?.value || "general";
 
-    if (!state.currentPdfFile && !customText) {
-      renderErrorSummary(toolConfigPanel, "Please upload a document or enter custom text for glossary processing.");
+    const useCustomText = selectedScope === "selection";
+    if (useCustomText && !customText) {
+      renderErrorSummary(toolConfigPanel, "Enter custom text to apply the glossary.");
+      return;
+    }
+    if (!useCustomText && !state.currentPdfFile) {
+      renderErrorSummary(toolConfigPanel, "Please upload a document for glossary processing.");
       return;
     }
     clearErrorSummary(toolConfigPanel);
@@ -8781,7 +8786,7 @@ function renderTranslateTool() {
 
     try {
       let respData = null;
-      if (selectedScope === "selection" && customText) {
+      if (useCustomText) {
         const payload = {
           selected_text: customText,
           source_language: srcLang,

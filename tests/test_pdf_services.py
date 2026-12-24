@@ -422,3 +422,14 @@ def test_parse_page_spec_ranges_and_keywords():
     assert parse_page_spec("even", total_pages=6) == [2, 4, 6]
     assert parse_page_spec("all", total_pages=4) == [1, 2, 3, 4]
     assert parse_page_spec("1, 3, 5-7, odd", total_pages=8) == [1, 3, 5, 6, 7]
+
+
+def test_parse_page_spec_accepts_range_whitespace_and_rejects_malformed_ranges():
+    from app.services.organizer import parse_page_spec
+
+    expected_pages = [1, 2, 3]
+    for spec in ("1 - 3", "1- 3", "1 -3"):
+        assert parse_page_spec(spec, total_pages=10) == expected_pages
+
+    assert parse_page_spec("1, 3, 5-7", total_pages=10) == [1, 3, 5, 6, 7]
+    assert parse_page_spec("1--3", total_pages=10) == []

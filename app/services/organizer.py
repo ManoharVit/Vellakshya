@@ -63,6 +63,8 @@ def parse_page_spec(spec: str, total_pages: int | None = None) -> list[int]:
         elif token == "all":
             pages.update(range(1, tot + 1))
         elif "-" in token:
+            if token.count("-") != 1:
+                continue
             bounds = [b.strip() for b in token.split("-", 1)]
             try:
                 start = int(bounds[0])

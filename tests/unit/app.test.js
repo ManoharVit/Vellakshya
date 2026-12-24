@@ -1,4 +1,12 @@
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+
+const appJs = readFileSync(new URL('../../app/static/js/app.js', import.meta.url), 'utf8');
+const parserStart = appJs.indexOf('function parsePageSpecClient(');
+const parserEnd = appJs.indexOf('\nfunction clearLiveRotatePreview(', parserStart);
+const parsePageSpecClient = new Function(
+  `${appJs.slice(parserStart, parserEnd)}\nreturn parsePageSpecClient;`,
+)();
 
 /**
  * Unit tests for client-side document processing, geometry, and color utilities.
@@ -61,5 +69,24 @@ describe('Color Translation and Bitmask Normalization', () => {
     expect(Boolean(testPerms & PERM_MODIFY)).toBe(false);
     expect(Boolean(testPerms & PERM_COPY)).toBe(false);
     expect(Boolean(testPerms & PERM_ANNOTATE)).toBe(true);
+  });
+});
+
+describe('Client-side page range parsing', () => {
+  it('accepts whitespace around range hyphens and matches backend page results', () => {
+    for (const spec of ['1 - 3', '1- 3', '1 -3']) {
+      expect(parsePageSpecClient(spec, 10)).toMatchObject({
+        valid: true,
+        pages: [1, 2, 3],
+      });
+    }
+  });
+
+  it('keeps comma-separated page lists and rejects malformed ranges', () => {
+    expect(parsePageSpecClient('1, 3, 5-7', 10)).toMatchObject({
+      valid: true,
+      pages: [1, 3, 5, 6, 7],
+    });
+    expect(parsePageSpecClient('1--3', 10).valid).toBe(false);
   });
 });

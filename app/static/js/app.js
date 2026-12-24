@@ -4345,7 +4345,7 @@ function parsePageSpecClient(spec, totalPages = null) {
     return { valid: true, pages: [], summary: "Even pages" };
   }
 
-  const parts = spec.split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean);
+  const parts = spec.replace(/\s*-\s*/g, "-").split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean);
   const matchedPages = new Set();
 
   for (const part of parts) {

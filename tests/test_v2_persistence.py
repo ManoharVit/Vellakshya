@@ -159,6 +159,21 @@ def test_v2_optimistic_concurrency_control():
     conflict_err = conflict_res.json()
     assert "version conflict" in conflict_err["detail"].lower()
 
+    # 4. Correct operation with base_version=2 -> advances to version 3
+    k_valid = f"op-del-{uuid.uuid4().hex[:8]}"
+    valid_next = client.post(
+        f"/api/v2/documents/{doc_id}/operations",
+        headers=headers,
+        json={
+            "operation": "delete_page",
+            "base_version": 2,
+            "idempotency_key": k_valid,
+            "parameters": {"page_number": 2},
+        },
+    )
+    assert valid_next.status_code == 200
+    assert valid_next.json()["version_no"] == 3
+
 
 def test_v2_rotate_rejects_malformed_page_ranges():
     headers = {"X-User-Id": "rot_malformed_user"}
@@ -221,21 +236,6 @@ def test_v2_rotate_rejects_malformed_page_ranges():
         assert [page.rotation for page in doc_v2] == [90, 90, 90, 0, 0]
     finally:
         doc_v2.close()
-
-    # 4. Correct operation with base_version=2 -> advances to version 3
-    k_valid = f"op-del-{uuid.uuid4().hex[:8]}"
-    valid_next = client.post(
-        f"/api/v2/documents/{doc_id}/operations",
-        headers=headers,
-        json={
-            "operation": "delete_page",
-            "base_version": 2,
-            "idempotency_key": k_valid,
-            "parameters": {"page_number": 2},
-        },
-    )
-    assert valid_next.status_code == 200
-    assert valid_next.json()["version_no"] == 3
 
 
 def test_v2_idempotency_replay():

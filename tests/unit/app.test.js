@@ -105,5 +105,6 @@ describe('Page range parsing (parsePageSpecClient)', () => {
   it('rejects malformed double-hyphen ranges', () => {
     expect(parsePageSpecClient('1--3', 5).valid).toBe(false);
     expect(parsePageSpecClient('1 - - 3', 5).valid).toBe(false);
+    expect(parsePageSpecClient('1--3,5', 5).valid).toBe(false);
   });
 });

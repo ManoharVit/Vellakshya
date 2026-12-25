@@ -67,10 +67,10 @@ def parse_page_spec(spec: str, total_pages: int | None = None) -> list[int]:
         elif "-" in token:
             match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
             if not match:
-                continue
+                raise ValueError(f"Invalid page range: {part.strip()!r}")
             start, end = int(match.group(1)), int(match.group(2))
             if start < 1 or end < 1:
-                continue
+                raise ValueError(f"Invalid page range: {part.strip()!r}")
             if start <= end:
                 pages.update(range(start, end + 1))
             else:

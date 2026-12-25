@@ -159,6 +159,69 @@ def test_v2_optimistic_concurrency_control():
     conflict_err = conflict_res.json()
     assert "version conflict" in conflict_err["detail"].lower()
 
+
+def test_v2_rotate_rejects_malformed_page_ranges():
+    headers = {"X-User-Id": "rot_malformed_user"}
+    pdf_bytes = create_sample_pdf(num_pages=5, text="Malformed Range Test")
+    res = client.post(
+        "/api/v2/documents",
+        headers=headers,
+        data={"title": "Malformed Range Doc"},
+        files={"file": ("five.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert res.status_code == 201, res.text
+    doc_id = res.json()["document"]["id"]
+
+    for bad_pages in ("1--3", "1 - - 3", "1--3,5"):
+        bad_res = client.post(
+            f"/api/v2/documents/{doc_id}/operations",
+            headers=headers,
+            json={
+                "operation": "rotate_page",
+                "base_version": 1,
+                "idempotency_key": f"op-bad-{uuid.uuid4().hex[:8]}",
+                "parameters": {"pages": bad_pages, "rotation": 90},
+            },
+        )
+        assert bad_res.status_code == 400, (
+            f"Expected 400 for {bad_pages!r}, got {bad_res.status_code}: {bad_res.text}"
+        )
+
+    # Document must still be at version 1 with no pages rotated
+    doc_res = client.get(f"/api/v2/documents/{doc_id}", headers=headers)
+    assert doc_res.json()["current_version"] == 1
+    ver1_res = client.get(f"/api/v2/documents/{doc_id}/versions/1", headers=headers)
+    assert ver1_res.status_code == 200
+    dl_res = client.get(ver1_res.json()["download_url"])
+    assert dl_res.status_code == 200
+    doc = fitz.open(stream=dl_res.content, filetype="pdf")
+    try:
+        assert [page.rotation for page in doc] == [0, 0, 0, 0, 0]
+    finally:
+        doc.close()
+
+    # Valid spaced range rotates only pages 1 through 3
+    ok_res = client.post(
+        f"/api/v2/documents/{doc_id}/operations",
+        headers=headers,
+        json={
+            "operation": "rotate_page",
+            "base_version": 1,
+            "idempotency_key": f"op-ok-{uuid.uuid4().hex[:8]}",
+            "parameters": {"pages": "1 - 3", "rotation": 90},
+        },
+    )
+    assert ok_res.status_code == 200, ok_res.text
+    ver2_res = client.get(f"/api/v2/documents/{doc_id}/versions/2", headers=headers)
+    assert ver2_res.status_code == 200
+    dl_v2 = client.get(ver2_res.json()["download_url"])
+    assert dl_v2.status_code == 200
+    doc_v2 = fitz.open(stream=dl_v2.content, filetype="pdf")
+    try:
+        assert [page.rotation for page in doc_v2] == [90, 90, 90, 0, 0]
+    finally:
+        doc_v2.close()
+
     # 4. Correct operation with base_version=2 -> advances to version 3
     k_valid = f"op-del-{uuid.uuid4().hex[:8]}"
     valid_next = client.post(

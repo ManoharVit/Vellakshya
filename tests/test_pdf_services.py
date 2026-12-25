@@ -3,6 +3,7 @@ Automated unit tests for PDF Workbench Pro services.
 """
 
 import fitz  # PyMuPDF
+import pytest
 
 from app.services import converter, editor, inspection, organizer, security
 
@@ -422,3 +423,16 @@ def test_parse_page_spec_ranges_and_keywords():
     assert parse_page_spec("even", total_pages=6) == [2, 4, 6]
     assert parse_page_spec("all", total_pages=4) == [1, 2, 3, 4]
     assert parse_page_spec("1, 3, 5-7, odd", total_pages=8) == [1, 3, 5, 6, 7]
+
+
+def test_parse_page_spec_whitespace_around_hyphens_and_malformed():
+    from app.services.organizer import parse_page_spec
+
+    assert parse_page_spec("1 - 3", total_pages=5) == [1, 2, 3]
+    assert parse_page_spec("1- 3", total_pages=5) == [1, 2, 3]
+    assert parse_page_spec("1 -3", total_pages=5) == [1, 2, 3]
+    assert parse_page_spec("1, 3 - 5, 7", total_pages=8) == [1, 3, 4, 5, 7]
+    assert parse_page_spec("1 - 3, 5", total_pages=6) == [1, 2, 3, 5]
+    for bad in ("1--3", "1 - - 3", "1--3,5"):
+        with pytest.raises(ValueError):
+            parse_page_spec(bad, total_pages=5)

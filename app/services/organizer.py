@@ -5,6 +5,8 @@ Provides page merge, split, rotate, delete, reorder, and extract capabilities.
 
 from __future__ import annotations
 
+import re
+
 import fitz  # PyMuPDF
 
 
@@ -63,16 +65,16 @@ def parse_page_spec(spec: str, total_pages: int | None = None) -> list[int]:
         elif token == "all":
             pages.update(range(1, tot + 1))
         elif "-" in token:
-            bounds = [b.strip() for b in token.split("-", 1)]
-            try:
-                start = int(bounds[0])
-                end = int(bounds[1])
-                if start <= end:
-                    pages.update(range(start, end + 1))
-                else:
-                    pages.update(range(end, start + 1))
-            except ValueError:
-                continue
+            match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
+            if not match:
+                raise ValueError(f"Invalid page range: {part.strip()!r}")
+            start, end = int(match.group(1)), int(match.group(2))
+            if start < 1 or end < 1:
+                raise ValueError(f"Invalid page range: {part.strip()!r}")
+            if start <= end:
+                pages.update(range(start, end + 1))
+            else:
+                pages.update(range(end, start + 1))
         else:
             try:
                 pages.add(int(token))

@@ -799,7 +799,10 @@ async def rotate_pdf_pages(
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
     doc.close()
-    page_list = organizer.parse_page_spec(pages, total_pages=total_pages) if pages else None
+    try:
+        page_list = organizer.parse_page_spec(pages, total_pages=total_pages) if pages else None
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     rotated = organizer.rotate_pages(pdf_bytes, pages=page_list, angle=angle)
     return Response(
         content=rotated,
@@ -820,7 +823,10 @@ async def delete_pdf_pages(
     """
     pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
-    page_list = organizer.parse_page_spec(pages)
+    try:
+        page_list = organizer.parse_page_spec(pages)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not page_list:
         raise HTTPException(
             status_code=400, detail="No valid page numbers or ranges provided to delete."
@@ -873,7 +879,10 @@ async def extract_pdf_pages(
     """
     pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
-    page_list = organizer.parse_page_spec(pages)
+    try:
+        page_list = organizer.parse_page_spec(pages)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not page_list:
         raise HTTPException(
             status_code=400, detail="No valid page numbers or ranges provided to extract."

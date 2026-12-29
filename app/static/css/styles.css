@@ -1342,6 +1342,13 @@ button,
   border-color: var(--accent-blue);
 }
 
+#btnExportJson:disabled {
+  opacity: 0.65;
+  background-color: var(--bg-card);
+  border-color: var(--border-color);
+  cursor: not-allowed;
+}
+
 /* Preview Canvas Area */
 .preview-panel {
   flex: 1;

@@ -4755,6 +4755,13 @@ function renderDeleteTool() {
       return;
     }
 
+    const totalPages = state.interactivePdfDoc ? state.interactivePdfDoc.numPages : (state.pageCount || 1);
+    const parsed = parsePageSpecClient(pages, totalPages);
+    if (!parsed.valid) {
+      showNotification(`Invalid page range: ${parsed.error}`, "error", 4000);
+      return;
+    }
+
     const btn = document.getElementById("btnRunDelete");
     const origHtml = btn.innerHTML;
     btn.innerHTML = `<span class="spinner"></span> Removing pages...`;
@@ -4775,7 +4782,6 @@ function renderDeleteTool() {
       }
 
       if (!blob) {
-        const parsed = parsePageSpecClient(pages, state.pageCount || 1);
         blob = await clientDeletePages(state.currentPdfFile, parsed.pages);
       }
 
@@ -4889,9 +4895,15 @@ function renderExtractTool() {
       renderErrorSummary(toolConfigPanel, "Please upload a PDF file first.");
       return;
     }
-    const pages = document.getElementById("extractPages").value;
+    const pages = document.getElementById("extractPages").value.trim();
     if (!pages) {
       renderErrorSummary(toolConfigPanel, "Please enter pages to extract (e.g. 1, 3, 5).");
+      return;
+    }
+    const totalPages = state.interactivePdfDoc ? state.interactivePdfDoc.numPages : (state.pageCount || 1);
+    const parsed = parsePageSpecClient(pages, totalPages);
+    if (!parsed.valid) {
+      renderErrorSummary(toolConfigPanel, `Invalid page range: ${parsed.error}`);
       return;
     }
     clearErrorSummary(toolConfigPanel);
@@ -4909,7 +4921,6 @@ function renderExtractTool() {
     }
 
     if (!blob) {
-      const parsed = parsePageSpecClient(pages, state.pageCount || 1);
       blob = await clientSplitPages(state.currentPdfFile, parsed.pages);
     }
 

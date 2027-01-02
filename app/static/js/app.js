@@ -2718,35 +2718,90 @@ async function clientPageNumbers(file, position = "bottom-center", format = "Pag
   return new Blob([outBytes], { type: "application/pdf" });
 }
 
+// Keep these limits equal to the ones above add_header_footer in editor.py.
+const RUNNING_TEXT_MARGIN = 40;
+const MIN_RUNNING_TEXT_SIZE = 6;
+
+// Width at font size 1 as drawText draws it. widthOfTextAtSize on the whole text would
+// subtract kerning, which drawText does not apply.
+function drawnTextWidth(text, font) {
+  return Array.from(text).reduce((sum, char) => sum + font.widthOfTextAtSize(char, 1), 0);
+}
+
+// Returns the font size for each page width so that the whole line fits. Throws if a
+// page would need text smaller than MIN_RUNNING_TEXT_SIZE.
+function fitRunningText(label, text, font, pageWidths, fontSize) {
+  const smallest = Math.min(MIN_RUNNING_TEXT_SIZE, fontSize);
+  const rooms = pageWidths.map((width) => width - 2 * Math.min(RUNNING_TEXT_MARGIN, width * 0.1));
+  const textWidth = drawnTextWidth(text, font);
+  const sizes = rooms.map((room) => Math.min(fontSize, room / textWidth));
+  const tightest = sizes.indexOf(Math.min(...sizes));
+  if (sizes[tightest] < smallest) {
+    const chars = Array.from(text);
+    let count = 0;
+    let used = 0;
+    while ((used += font.widthOfTextAtSize(chars[count], smallest)) <= rooms[tightest]) count += 1;
+    throw new Error(
+      `The ${label} is too long to stay readable on page ${tightest + 1}. ` +
+        `Only the first ${count} of its ${chars.length} characters fit. Shorten it and try again.`
+    );
+  }
+  return sizes;
+}
+
+// The page as the reader sees it: its size after cropping and rotation, and where a
+// point measured from the visible bottom left corner lies in PDF coordinates.
+function visiblePageFrame(page) {
+  const media = page.getMediaBox();
+  const crop = page.getCropBox();
+  const left = Math.max(media.x, crop.x);
+  const bottom = Math.max(media.y, crop.y);
+  const right = Math.min(media.x + media.width, crop.x + crop.width);
+  const top = Math.min(media.y + media.height, crop.y + crop.height);
+  const angle = ((page.getRotation().angle % 360) + 360) % 360;
+  const sideways = angle === 90 || angle === 270;
+  return {
+    width: sideways ? top - bottom : right - left,
+    height: sideways ? right - left : top - bottom,
+    angle,
+    toPdf(x, y) {
+      if (angle === 90) return { x: right - y, y: bottom + x };
+      if (angle === 180) return { x: right - x, y: top - y };
+      if (angle === 270) return { x: left + y, y: top - x };
+      return { x: left + x, y: bottom + y };
+    },
+  };
+}
+
 async function clientHeaderFooter(file, headerText = "", footerText = "", fontSize = 10) {
   if (!window.PDFLib) throw new Error("Client PDF engine (pdf-lib) is loading.");
   const bytes = await file.arrayBuffer();
   const pdfDoc = await PDFLib.PDFDocument.load(bytes);
   const font = await pdfDoc.embedFont(PDFLib.StandardFonts.Helvetica);
   const pages = pdfDoc.getPages();
-  for (const page of pages) {
-    const { width, height } = page.getSize();
-    if (headerText) {
-      const hw = font.widthOfTextAtSize(headerText, fontSize);
-      page.drawText(headerText, {
-        x: (width - hw) / 2,
-        y: height - 28,
-        size: fontSize,
+  const frames = pages.map(visiblePageFrame);
+  const widths = frames.map((frame) => frame.width);
+  // Measure both lines on every page first, so a text that is too long changes nothing.
+  const runningLines = [
+    { label: "header", text: headerText, baseline: (height) => height - 28 },
+    { label: "footer", text: footerText, baseline: () => 20 },
+  ]
+    .map((line) => ({ ...line, text: line.text.replace(/[\r\n\t]+/g, " ").trim() }))
+    .filter((line) => line.text)
+    .map((line) => ({ ...line, sizes: fitRunningText(line.label, line.text, font, widths, fontSize) }));
+  pages.forEach((page, idx) => {
+    const { width, height, angle, toPdf } = frames[idx];
+    for (const { text, sizes, baseline } of runningLines) {
+      const size = sizes[idx];
+      page.drawText(text, {
+        ...toPdf((width - drawnTextWidth(text, font) * size) / 2, baseline(height)),
+        size,
         font,
         color: PDFLib.rgb(0.3, 0.3, 0.3),
+        rotate: PDFLib.degrees(angle),
       });
     }
-    if (footerText) {
-      const fw = font.widthOfTextAtSize(footerText, fontSize);
-      page.drawText(footerText, {
-        x: (width - fw) / 2,
-        y: 20,
-        size: fontSize,
-        font,
-        color: PDFLib.rgb(0.3, 0.3, 0.3),
-      });
-    }
-  }
+  });
   const outBytes = await pdfDoc.save();
   return new Blob([outBytes], { type: "application/pdf" });
 }
@@ -5930,6 +5985,7 @@ function renderHeaderFooterTool() {
 
     try {
       let blob = null;
+      let refusal = null;
       const isNetlify = window.location.hostname.includes("netlify.app");
       if (!isNetlify) {
         try {
@@ -5939,8 +5995,12 @@ function renderHeaderFooterTool() {
           formData.append("footer", document.getElementById("hfFooter").value);
           const res = await fetch("/api/edit/header-footer", { method: "POST", body: formData });
           if (res.ok) blob = await res.blob();
+          else if (res.status === 422) refusal = (await res.json()).detail;
         } catch (_) {}
       }
+
+      // The server measured the text and it does not fit. The browser engine is for an unavailable API.
+      if (typeof refusal === "string") throw new Error(refusal);
 
       if (!blob) {
         blob = await clientHeaderFooter(

@@ -105,7 +105,7 @@ def delete_pages(pdf_bytes: bytes, pages_to_delete: list[int]) -> bytes:
 
 def reorder_pages(pdf_bytes: bytes, new_order: list[int]) -> bytes:
     """
-    Reorders pages based on a 1-indexed list, e.g. [3, 1, 2].
+    Reorders pages based on a 1-indexed list, preserving descriptive metadata.
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     new_doc = fitz.open()
@@ -114,6 +114,11 @@ def reorder_pages(pdf_bytes: bytes, new_order: list[int]) -> bytes:
         if 1 <= page_num <= len(doc):
             new_doc.insert_pdf(doc, from_page=page_num - 1, to_page=page_num - 1)
 
+    # Page insertion does not copy document-level metadata.
+    metadata = doc.metadata or {}
+    new_doc.set_metadata(
+        {key: metadata.get(key, "") for key in ("title", "author", "subject", "keywords")}
+    )
     out_bytes = new_doc.tobytes()
     doc.close()
     new_doc.close()

@@ -61,6 +61,58 @@ def test_api_inspect():
     assert data["is_encrypted"] is False
 
 
+def test_api_reorder_preserves_metadata_and_respects_explicit_deletion():
+    metadata = {
+        "title": "Sample report",
+        "author": "Example author",
+        "subject": "Page organization",
+        "keywords": "reorder, sample",
+    }
+    with fitz.open() as source:
+        for number in range(1, 4):
+            source.new_page().insert_text((50, 100), f"Page {number}")
+        source.set_metadata(metadata)
+        source_bytes = source.tobytes()
+
+    reordered = client.post(
+        "/api/organize/reorder",
+        files={"file": ("test.pdf", source_bytes, "application/pdf")},
+        data={"order": "2,1,3"},
+    )
+    assert reordered.status_code == 200
+    with fitz.open(stream=reordered.content, filetype="pdf") as pdf:
+        assert [page.get_text().strip() for page in pdf] == ["Page 2", "Page 1", "Page 3"]
+        assert {key: pdf.metadata[key] for key in metadata} == metadata
+
+    deleted = client.post(
+        "/api/inspect/delete-metadata",
+        files={"file": ("test.pdf", reordered.content, "application/pdf")},
+        data={"fields": "author"},
+    )
+    assert deleted.status_code == 200
+    expected = {**metadata, "author": ""}
+    with fitz.open(stream=deleted.content, filetype="pdf") as pdf:
+        assert {key: pdf.metadata[key] for key in metadata} == expected
+
+    cleared = client.post(
+        "/api/inspect/delete-metadata",
+        files={"file": ("test.pdf", deleted.content, "application/pdf")},
+    )
+    assert cleared.status_code == 200
+    with fitz.open(stream=cleared.content, filetype="pdf") as pdf:
+        assert all(pdf.metadata[key] == "" for key in metadata)
+
+    reordered_again = client.post(
+        "/api/organize/reorder",
+        files={"file": ("test.pdf", cleared.content, "application/pdf")},
+        data={"order": "2,1,3"},
+    )
+    assert reordered_again.status_code == 200
+    with fitz.open(stream=reordered_again.content, filetype="pdf") as pdf:
+        assert [page.get_text().strip() for page in pdf] == ["Page 1", "Page 2", "Page 3"]
+        assert all(pdf.metadata[key] == "" for key in metadata)
+
+
 def test_api_delete_metadata():
     pdf_bytes = get_sample_pdf_bytes()
     # 1. Update metadata first

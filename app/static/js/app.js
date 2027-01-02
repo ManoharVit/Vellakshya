@@ -3571,27 +3571,15 @@ function setupUndoRedo() {
     const tag = document.activeElement ? document.activeElement.tagName.toLowerCase() : "";
     const isTyping = tag === "input" || tag === "textarea" || document.activeElement?.isContentEditable;
 
-    const modifier = e.ctrlKey || e.metaKey;
+    if (isTyping || !(e.ctrlKey || e.metaKey)) return;
 
-    if (modifier && e.key.toLowerCase() === "z") {
-      if (e.shiftKey) {
-        // Redo (Cmd+Shift+Z)
-        if (!isTyping || !document.activeElement?.value) {
-          e.preventDefault();
-          performRedo();
-        }
-      } else {
-        // Undo (Cmd+Z or Ctrl+Z)
-        if (!isTyping || !document.activeElement?.value) {
-          e.preventDefault();
-          performUndo();
-        }
-      }
-    } else if (modifier && e.key.toLowerCase() === "y") {
-      // Redo (Ctrl+Y)
-      if (!isTyping || !document.activeElement?.value) {
-        e.preventDefault();
+    const key = e.key.toLowerCase();
+    if (key === "z" || key === "y") {
+      e.preventDefault();
+      if (key === "y" || e.shiftKey) {
         performRedo();
+      } else {
+        performUndo();
       }
     }
   });

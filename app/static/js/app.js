@@ -3614,7 +3614,9 @@ const workspaceSession = (() => {
 const workspacePath = "/api/ai/workspace-documents";
 
 function activateFileForAi(file) {
+  const changed = state.currentPdfFile !== file;
   state.currentPdfFile = file;
+  if (changed && state.activeTool === "forms") renderFormsTool();
   if (file) {
     const job = workspaceJob(file);
     updateWorkspaceAiStatus(file, job);
@@ -6258,67 +6260,96 @@ function renderFormsTool() {
     <div class="panel-section" id="formFieldsContainer" style="display:none;">
       <div class="section-label">Form Fields</div>
       <div id="fieldsList" style="display:flex; flex-direction:column; gap:8px;"></div>
-      <button class="btn-primary" style="margin-top:12px;" id="btnFillForm">Save Filled PDF</button>
-      <button class="btn-secondary" style="margin-top:4px;" id="btnExportJson">Export Fields as JSON</button>
+      <button class="btn-primary" style="margin-top:12px;" id="btnFillForm" disabled>Save Filled PDF</button>
+      <button class="btn-secondary" style="margin-top:4px;" id="btnExportJson" disabled>Export Fields as JSON</button>
     </div>
   `;
 
+  const file = state.currentPdfFile;
+  const container = document.getElementById("formFieldsContainer");
+  const list = document.getElementById("fieldsList");
+  const fillButton = document.getElementById("btnFillForm");
+  const exportButton = document.getElementById("btnExportJson");
   let currentFields = [];
+  // Each panel instance belongs to one document. Changing documents or tools
+  // replaces the panel, so late responses must not update the new instance.
+  const isCurrent = () => container.isConnected && state.currentPdfFile === file;
+  const canSubmit = () => isCurrent() && currentFields.length > 0;
 
   document.getElementById("formUploadArea").appendChild(
-    buildDropZone(".pdf", false, async (file) => {
-      activateFileForAi(file);
-      setPreviewContent(file, "application/pdf", file.name);
-
-      // Fetch fields
-      const formData = new FormData();
-      formData.append("file", file);
-      const res = await fetch("/api/forms/fields", { method: "POST", body: formData });
-      const data = await res.json();
-      currentFields = data.fields;
-
-      const container = document.getElementById("formFieldsContainer");
-      const list = document.getElementById("fieldsList");
-      container.style.display = "block";
-
-      if (currentFields.length === 0) {
-        list.innerHTML = `<p style="font-size:12px; color: var(--text-muted);">No AcroForm interactive fields detected in this document.</p>`;
-      } else {
-        list.innerHTML = currentFields
-          .map(
-            (f) => `
-            <div class="form-group">
-              <label class="form-label">${escapeHtml(f.name)} (${escapeHtml(f.type)})</label>
-              <input type="text" class="form-input form-field-input" data-name="${escapeHtml(f.name)}" value="${escapeHtml(f.value || "")}" />
-            </div>
-          `
-          )
-          .join("");
-      }
+    buildDropZone(".pdf", false, (selectedFile) => {
+      activateFileForAi(selectedFile);
+      setPreviewContent(selectedFile, "application/pdf", selectedFile.name);
     })
   );
 
-  document.getElementById("btnFillForm").onclick = async () => {
-    const inputs = document.querySelectorAll(".form-field-input");
+  async function loadFields() {
+    container.style.display = "block";
+    list.innerHTML = `<p role="status">Loading form fields…</p>`;
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch("/api/forms/fields", { method: "POST", body: formData });
+      if (!res.ok) throw new Error("Could not load form fields.");
+      const data = await res.json();
+      if (!Array.isArray(data.fields)) throw new Error("Invalid field response.");
+      if (!isCurrent()) return;
+      currentFields = data.fields;
+      if (currentFields.length === 0) {
+        list.innerHTML = `<p role="status" style="font-size:12px; color: var(--text-muted);">No AcroForm interactive fields detected in this document.</p>`;
+        return;
+      }
+      list.innerHTML = currentFields
+        .map(
+          (f) => `
+          <div class="form-group">
+            <label class="form-label">${escapeHtml(f.name)} (${escapeHtml(f.type)})</label>
+            <input type="text" class="form-input form-field-input" data-name="${escapeHtml(f.name)}" value="${escapeHtml(f.value || "")}" />
+          </div>
+        `)
+        .join("");
+      fillButton.disabled = false;
+      exportButton.disabled = false;
+    } catch (_) {
+      if (!isCurrent()) return;
+      currentFields = [];
+      list.innerHTML = `<p role="alert">Could not load form fields. Select the document again to retry.</p>`;
+    }
+  }
+  if (file) void loadFields();
+
+  fillButton.onclick = async () => {
+    if (!canSubmit() || fillButton.disabled) return;
+    const inputs = list.querySelectorAll(".form-field-input");
     const data = {};
     inputs.forEach((input) => {
       data[input.getAttribute("data-name")] = input.value;
     });
 
     const formData = new FormData();
-    formData.append("file", state.currentPdfFile);
+    formData.append("file", file);
     formData.append("data_json", JSON.stringify(data));
 
-    const res = await fetch("/api/forms/fill", { method: "POST", body: formData });
-    const blob = await res.blob();
-    const baseName = state.currentPdfFile ? state.currentPdfFile.name.replace(/\.[^/.]+$/, "") : "document";
-    const filledName = `${baseName}_filled.pdf`;
-    setPreviewContent(blob, "application/pdf", filledName);
-    await savePdf(blob, filledName);
+    fillButton.disabled = true;
+    try {
+      const res = await fetch("/api/forms/fill", { method: "POST", body: formData });
+      if (!res.ok) throw new Error("Could not save the filled PDF.");
+      const blob = await res.blob();
+      if (!isCurrent()) return;
+      const baseName = file.name.replace(/\.[^/.]+$/, "");
+      const filledName = `${baseName}_filled.pdf`;
+      setPreviewContent(blob, "application/pdf", filledName);
+      await savePdf(blob, filledName);
+    } catch (_) {
+      if (isCurrent()) renderErrorSummary(toolConfigPanel, "Could not save the filled PDF.");
+    } finally {
+      if (canSubmit()) fillButton.disabled = false;
+    }
   };
 
-  document.getElementById("btnExportJson").onclick = () => {
-    const baseName = state.currentPdfFile ? state.currentPdfFile.name.replace(/\.[^/.]+$/, "") : "document";
+  exportButton.onclick = () => {
+    if (!canSubmit() || exportButton.disabled) return;
+    const baseName = file.name.replace(/\.[^/.]+$/, "");
     const blob = new Blob([JSON.stringify(currentFields, null, 2)], { type: "application/json" });
     downloadBlob(blob, `${baseName}_form_data.json`);
   };

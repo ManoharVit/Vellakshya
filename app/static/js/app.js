@@ -2603,6 +2603,10 @@ async function clientSplitPages(file, pageIndices) {
   if (!window.PDFLib) throw new Error("Client PDF engine (pdf-lib) is loading.");
   const bytes = await file.arrayBuffer();
   const srcDoc = await PDFLib.PDFDocument.load(bytes);
+  return copyPagesToPdf(srcDoc, pageIndices);
+}
+
+async function copyPagesToPdf(srcDoc, pageIndices) {
   const newDoc = await PDFLib.PDFDocument.create();
   const validIndices = pageIndices.map((p) => p - 1).filter((idx) => idx >= 0 && idx < srcDoc.getPageCount());
   const copied = await newDoc.copyPages(srcDoc, validIndices);
@@ -4217,6 +4221,22 @@ function renderMergeTool() {
 // -------------------------------------------------------------
 // 3. SPLIT TOOL
 // -------------------------------------------------------------
+function parseSplitGroups(ranges, totalPages) {
+  const pages = new Set();
+  for (const [index, raw] of ranges.split(",").entries()) {
+    const group = raw.trim();
+    // Split accepts one page or one range per group, not general page filters.
+    const parsed = /^\d+(?: *- *\d+)?$/.test(group)
+      ? parsePageSpecClient(group.replace(/ /g, ""), totalPages)
+      : null;
+    if (!parsed?.valid) {
+      throw new Error(`Invalid split group ${index + 1} ("${group || "empty"}"). Use a page or ascending range within 1-${totalPages}.`);
+    }
+    for (const page of parsed.pages) pages.add(page);
+  }
+  return [...pages].sort((a, b) => a - b);
+}
+
 function renderSplitTool() {
   toolConfigPanel.innerHTML = `
     <div class="panel-section">
@@ -4252,27 +4272,35 @@ function renderSplitTool() {
     }
     clearErrorSummary(toolConfigPanel);
     const ranges = document.getElementById("splitRanges").value;
-    const formData = new FormData();
-    formData.append("file", state.currentPdfFile);
-    formData.append("ranges", ranges);
-
-    let blob = null;
+    const file = state.currentPdfFile;
+    let blob;
     let isZip = false;
-    const isNetlify = window.location.hostname.includes("netlify.app");
-    if (!isNetlify) {
-      try {
-        const res = await fetch("/api/organize/split", { method: "POST", body: formData });
-        if (res.ok) {
-          blob = await res.blob();
-          isZip = (res.headers.get("Content-Type") || "").includes("zip");
+    try {
+      const source = await PDFLib.PDFDocument.load(await file.arrayBuffer());
+      const pages = parseSplitGroups(ranges, source.getPageCount());
+      let response;
+      if (!window.location.hostname.includes("netlify.app")) {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("ranges", ranges);
+        // Only a network failure should trigger local processing.
+        response = await fetch("/api/organize/split", { method: "POST", body: formData }).catch(() => null);
+      }
+      if (response) {
+        if (!response.ok) {
+          const error = await response.json().catch(() => null);
+          throw new Error(typeof error?.detail === "string" ? error.detail : "The server rejected the split.");
         }
-      } catch (_) {}
+        blob = await response.blob();
+        isZip = (response.headers.get("Content-Type") || "").includes("zip");
+      } else {
+        blob = await copyPagesToPdf(source, pages);
+      }
+    } catch (err) {
+      renderErrorSummary(toolConfigPanel, err.message);
+      return;
     }
-    if (!blob) {
-      const parsed = parsePageSpecClient(ranges, state.pageCount || 1);
-      blob = await clientSplitPages(state.currentPdfFile, parsed.pages);
-    }
-    const baseName = state.currentPdfFile ? state.currentPdfFile.name.replace(/\.[^/.]+$/, "") : "document";
+    const baseName = file.name.replace(/\.[^/.]+$/, "");
     const cleanRanges = ranges.replace(/\s+/g, "").replace(/,/g, "_");
     const splitName = isZip ? `${baseName}_split_pages.zip` : `${baseName}_split_p${cleanRanges || "1"}.pdf`;
     if (isZip) {

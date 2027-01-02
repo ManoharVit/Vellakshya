@@ -553,6 +553,8 @@ async def execute_operation(
             "created_at": new_version.created_at.isoformat(),
         }
 
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except VersionConflictError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except PermissionDeniedError as e:

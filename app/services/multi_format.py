@@ -314,6 +314,29 @@ def parse_markdown_to_structure(content: bytes) -> dict[str, Any]:
     }
 
 
+def _wrap_cell_text(text: str, width: float, font_size: float) -> list[str]:
+    """Wraps cell text to a measured width, breaking words only when they cannot fit."""
+    lines: list[str] = []
+    for line in text.splitlines() or [""]:
+        line = line.expandtabs(4)
+        while True:
+            end, used = 0, 0.0
+            while end < len(line):
+                used += pymupdf.get_text_length(line[end], fontname="helv", fontsize=font_size)
+                if used > width and end:
+                    break
+                end += 1
+            if end == len(line):
+                lines.append(line)
+                break
+            space = line.rfind(" ", 0, end + 1)
+            if space > 0:
+                end = space
+            lines.append(line[:end])
+            line = line[end:].lstrip(" ")
+    return lines
+
+
 def synthesize_pdf_from_structure(doc_data: dict[str, Any], filename: str = "document") -> bytes:
     """
     Renders structured blocks into a publication-grade, high-fidelity PDF document.
@@ -444,45 +467,61 @@ def synthesize_pdf_from_structure(doc_data: dict[str, Any], filename: str = "doc
             if col_count == 0:
                 continue
 
-            col_width = content_width / col_count
-            row_height = 20.0
+            # Very wide tables continue in further column groups so cells stay readable.
+            max_cols = int(content_width // 40)
+            col_width = content_width / min(col_count, max_cols)
+            line_height = 10.0
+            bottom = page_height - margin_bottom - 4
 
-            for r_idx, row in enumerate(rows):
-                ensure_space(row_height + 4)
-                row_rect = pymupdf.Rect(
-                    margin_x, cursor_y, margin_x + content_width, cursor_y + row_height
-                )
-
-                # Background fill
-                if r_idx == 0:
-                    current_page.draw_rect(
-                        row_rect, color=(0.80, 0.85, 0.92), fill=(0.93, 0.95, 1.0)
-                    )
-                elif r_idx % 2 == 1:
-                    current_page.draw_rect(
-                        row_rect, color=(0.90, 0.92, 0.94), fill=(0.97, 0.98, 0.99)
-                    )
-                else:
-                    current_page.draw_rect(row_rect, color=(0.90, 0.92, 0.94), fill=(1.0, 1.0, 1.0))
-
-                for c_idx, cell_text in enumerate(row):
-                    cell_x = margin_x + (c_idx * col_width)
-                    cell_rect = pymupdf.Rect(
-                        cell_x + 4, cursor_y + 3, cell_x + col_width - 4, cursor_y + row_height - 3
-                    )
-                    font_color = (0.06, 0.09, 0.16) if r_idx == 0 else (0.20, 0.25, 0.33)
+            for first_col in range(0, col_count, max_cols):
+                for r_idx, row in enumerate(rows):
                     font_size = 8.5 if r_idx == 0 else 8.0
-                    truncated = cell_text[:35] + ("..." if len(cell_text) > 35 else "")
-                    current_page.insert_text(
-                        (cell_x + 6, cursor_y + 13),
-                        truncated,
-                        fontsize=font_size,
-                        fontname="helv",
-                        color=font_color,
-                    )
+                    font_color = (0.06, 0.09, 0.16) if r_idx == 0 else (0.20, 0.25, 0.33)
+                    if r_idx == 0:
+                        border, fill = (0.80, 0.85, 0.92), (0.93, 0.95, 1.0)
+                    elif r_idx % 2 == 1:
+                        border, fill = (0.90, 0.92, 0.94), (0.97, 0.98, 0.99)
+                    else:
+                        border, fill = (0.90, 0.92, 0.94), (1.0, 1.0, 1.0)
 
-                cursor_y += row_height
-            cursor_y += 10
+                    cells = [
+                        _wrap_cell_text(cell_text, col_width - 12, font_size)
+                        for cell_text in row[first_col : first_col + max_cols]
+                    ]
+                    line_count = max((len(c) for c in cells), default=1)
+                    start = 0
+                    while start < line_count:
+                        # Keep a row on one page when it fits; split only oversized rows.
+                        height = 20.0 + (line_count - start - 1) * line_height
+                        ensure_space((height if height <= bottom - margin_top else 20.0) + 4)
+                        fits = int((bottom - cursor_y - 20.0) // line_height) + 1
+                        count = min(fits, line_count - start)
+                        row_height = 20.0 + (count - 1) * line_height
+
+                        current_page.draw_rect(
+                            pymupdf.Rect(
+                                margin_x,
+                                cursor_y,
+                                margin_x + content_width,
+                                cursor_y + row_height,
+                            ),
+                            color=border,
+                            fill=fill,
+                        )
+                        for c_idx, lines in enumerate(cells):
+                            if lines[start : start + count]:
+                                current_page.insert_text(
+                                    (margin_x + (c_idx * col_width) + 6, cursor_y + 13),
+                                    lines[start : start + count],
+                                    fontsize=font_size,
+                                    lineheight=line_height / font_size,
+                                    fontname="helv",
+                                    color=font_color,
+                                )
+
+                        cursor_y += row_height
+                        start += count
+                cursor_y += 10
 
     # Add page numbers to all generated pages
     total_pages = len(doc)

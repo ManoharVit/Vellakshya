@@ -6,6 +6,7 @@ Handles watermarking, pagination/Bates numbering, headers/footers, text replacem
 from __future__ import annotations
 
 import re
+from itertools import accumulate, takewhile
 from typing import Optional
 
 import fitz  # PyMuPDF
@@ -246,6 +247,41 @@ def add_page_numbers(
     return out_bytes
 
 
+# Keep these limits equal to the ones above clientHeaderFooter in app.js.
+RUNNING_TEXT_MARGIN = 40.0
+MIN_RUNNING_TEXT_SIZE = 6.0
+
+
+def _fit_running_text(
+    label: str, text: str, page_widths: list[float], font_size: float
+) -> list[tuple[float, float]]:
+    """
+    Returns (left margin, font size) for each page so that the whole line fits.
+    Raises PdfEditError if a page would need text smaller than MIN_RUNNING_TEXT_SIZE.
+    """
+    smallest = min(MIN_RUNNING_TEXT_SIZE, font_size)
+    unit_width = fitz.get_text_length(text, fontname="helv", fontsize=1)
+    fits = []
+    for width in page_widths:
+        margin = min(RUNNING_TEXT_MARGIN, width * 0.1)
+        fits.append((margin, min(font_size, (width - 2 * margin) / unit_width)))
+
+    tightest = min(range(len(fits)), key=lambda idx: fits[idx][1])
+    margin, size = fits[tightest]
+    if size < smallest:
+        room = page_widths[tightest] - 2 * margin
+        used = accumulate(
+            fitz.get_text_length(char, fontname="helv", fontsize=smallest) for char in text
+        )
+        count = sum(1 for _ in takewhile(lambda width: width <= room, used))
+        raise PdfEditError(
+            f"The {label} is too long to stay readable on page {tightest + 1}. "
+            f"Only the first {count} of its {len(text)} characters fit. "
+            "Shorten it and try again."
+        )
+    return fits
+
+
 def add_header_footer(
     pdf_bytes: bytes,
     header_text: str = "",
@@ -253,27 +289,38 @@ def add_header_footer(
     font_size: int = 9,
 ) -> bytes:
     """
-    Inserts running header and footer text across all pages.
+    Inserts a running header and footer line across all pages.
+
+    Long text is made smaller where a page is too narrow for it. Raises PdfEditError,
+    before changing any page, if it would become too small to read.
     """
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-
-    for page in doc:
-        rect = page.rect
-        if header_text:
-            page.insert_text(
-                fitz.Point(40, 30), header_text, fontsize=font_size, color=(0.4, 0.4, 0.4)
+    # Each is one line: further lines would run into the page or off its bottom edge.
+    header_text, footer_text = (
+        re.sub(r"[\r\n\t]+", " ", text).strip() for text in (header_text, footer_text)
+    )
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        widths = [page.rect.width for page in doc]
+        running_lines = [
+            (text, is_footer, _fit_running_text(label, text, widths, font_size))
+            for label, text, is_footer in (
+                ("header", header_text, False),
+                ("footer", footer_text, True),
             )
-        if footer_text:
-            page.insert_text(
-                fitz.Point(40, rect.height - 30),
-                footer_text,
-                fontsize=font_size,
-                color=(0.4, 0.4, 0.4),
-            )
-
-    out_bytes = doc.tobytes()
-    doc.close()
-    return out_bytes
+            if text
+        ]
+        for idx, page in enumerate(doc):
+            for text, is_footer, fits in running_lines:
+                margin, size = fits[idx]
+                baseline = page.rect.height - 30 if is_footer else 30
+                page.insert_text(
+                    # page.rect is the page as displayed, insert_text expects it unrotated.
+                    fitz.Point(margin, baseline) * page.derotation_matrix,
+                    text,
+                    fontsize=size,
+                    rotate=page.rotation,
+                    color=(0.4, 0.4, 0.4),
+                )
+        return doc.tobytes()
 
 
 def highlight_search_terms(

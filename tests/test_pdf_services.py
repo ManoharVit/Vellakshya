@@ -3,6 +3,7 @@ Automated unit tests for PDF Workbench Pro services.
 """
 
 import fitz  # PyMuPDF
+import pytest
 
 from app.services import converter, editor, inspection, organizer, security
 
@@ -67,6 +68,42 @@ def test_organizer_rotate_and_delete():
     doc_del = fitz.open(stream=deleted, filetype="pdf")
     assert len(doc_del) == 2
     doc_del.close()
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {
+            "title": "Sample report",
+            "author": "Example author",
+            "subject": "Page organization",
+            "keywords": "reorder, sample",
+        },
+        {"title": "Sample report", "author": "", "subject": "", "keywords": "sample"},
+        {"title": "", "author": "", "subject": "", "keywords": ""},
+    ],
+    ids=["populated", "partly-empty", "all-empty"],
+)
+def test_reorder_preserves_descriptive_metadata(metadata):
+    with fitz.open(stream=create_sample_pdf(), filetype="pdf") as source:
+        source.set_metadata(metadata)
+        source_bytes = source.tobytes()
+
+    with (
+        fitz.open(stream=source_bytes, filetype="pdf") as original,
+        fitz.open(
+            stream=organizer.reorder_pages(source_bytes, [2, 1, 3]), filetype="pdf"
+        ) as reordered,
+    ):
+        assert len(reordered) == len(original) == 3
+        assert [page.get_text() for page in reordered] == [
+            original[index].get_text() for index in [1, 0, 2]
+        ]
+        assert (
+            {key: reordered.metadata[key] for key in metadata}
+            == {key: original.metadata[key] for key in metadata}
+            == metadata
+        )
 
 
 def test_editor_watermark_and_numbers():

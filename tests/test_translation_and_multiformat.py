@@ -474,3 +474,61 @@ def test_api_translate_tenant_isolation_f05(client):
     )
     assert owner_resp.status_code == 200
     assert owner_resp.json()["target_language"] == "es"
+
+
+def test_synthesized_table_preserves_long_and_multiline_cells_across_pages():
+    long_id = "ID" + "ABCDEFGH" * 12 + "UNIQUESUFFIX"
+    notes = "\n".join(f"note-{n:03d}" for n in range(120))  # taller than one page
+    rows = [["Identifier", "Notes"], [long_id, notes], ["after-one", "x"], ["after-two", "y"]]
+
+    pdf_bytes = synthesize_pdf_from_structure(
+        {"format": "csv", "blocks": [{"type": "table", "rows": rows}]}
+    )
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        assert len(doc) > 1
+        words = [
+            (p, fitz.Rect(w[:4]), w[4])
+            for p, page in enumerate(doc)
+            for w in page.get_text("words")
+        ]
+
+    divider = 54 + 487 / 2
+    body = [(p, r, w) for p, r, w in words if r.y1 < 788]
+    id_parts = [
+        w
+        for _, r, w in body
+        if r.x0 < divider and (w.startswith("ID") or "ABCD" in w or "SUFFIX" in w)
+    ]
+    assert len(id_parts) > 1
+    assert "".join(id_parts) == long_id
+    assert all(r.x1 <= divider for _, r, w in body if w in id_parts)
+
+    found_notes = [(p, r, w) for p, r, w in body if w.startswith("note-")]
+    assert [w for _, _, w in found_notes] == notes.split("\n")
+
+    position = {w: (p, r.y0) for p, r, w in body}
+    last_note, first, second = position["note-119"], position["after-one"], position["after-two"]
+    assert last_note < first < second
+    if last_note[0] == first[0]:
+        assert first[1] - last_note[1] == pytest.approx(20)
+    assert (second[0], second[1] - first[1]) == (first[0], pytest.approx(20))
+
+
+def test_synthesized_wide_table_keeps_cells_apart():
+    rows = [[f"value-{n:02d}-end" for n in range(30)]]
+
+    pdf_bytes = synthesize_pdf_from_structure(
+        {"format": "csv", "blocks": [{"type": "table", "rows": rows}]}
+    )
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        words = [fitz.Rect(w[:4]) for w in doc[0].get_text("words")]
+        text = doc[0].get_text().replace("\n", "")
+
+    assert all(cell in text for cell in rows[0])
+    # Every word stays inside one of the equal-width columns of its 12-column group.
+    column = 487 / 12
+    for word in words:
+        if word.y0 > 150 and word.y1 < 788:
+            assert int((word.x0 - 54) // column) == int((word.x1 - 54) // column) < 12

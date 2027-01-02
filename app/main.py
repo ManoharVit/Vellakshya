@@ -750,16 +750,17 @@ async def merge_pdf_files(
 @app.post("/api/organize/split")
 async def split_pdf(
     file: UploadFile = File(...),
-    ranges: str = Form("1-2, 3"),  # e.g. "1-2, 3"
+    ranges: str = Form(""),
 ):
     """
     Splits PDF by specified page ranges.
     """
     pdf_bytes = await read_upload(file)
     check_pdf_upload(pdf_bytes)
-    parts = organizer.split_pdf_by_ranges(pdf_bytes, ranges)
-    if not parts:
-        raise HTTPException(status_code=400, detail="Invalid page ranges specified.")
+    try:
+        parts = organizer.split_pdf_by_ranges(pdf_bytes, ranges)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     stem = Path(file.filename or "document").stem
     # Return as single or zip

@@ -5,6 +5,8 @@ Provides page merge, split, rotate, delete, reorder, and extract capabilities.
 
 from __future__ import annotations
 
+import re
+
 import fitz  # PyMuPDF
 
 
@@ -137,35 +139,38 @@ def extract_pages(pdf_bytes: bytes, pages_to_extract: list[int]) -> bytes:
     return out_bytes
 
 
+def _parse_split_groups(ranges: str, total_pages: int) -> list[tuple[str, int, int]]:
+    """Validate all groups before copying any pages, retaining order and duplicates."""
+    groups = []
+    for position, raw in enumerate(ranges.split(","), 1):
+        group = raw.strip()
+        match = re.fullmatch(r"([0-9]+)(?: *- *([0-9]+))?", group)
+        error = (
+            f'Invalid split group {position} ("{group or "empty"}"). '
+            f"Use a page or ascending range within 1-{total_pages}."
+        )
+        if not match:
+            raise ValueError(error)
+        try:
+            start = int(match[1])
+            end = int(match[2]) if match[2] else start
+        except ValueError as exc:
+            raise ValueError(error) from exc
+        if not 1 <= start <= end <= total_pages:
+            raise ValueError(error)
+        groups.append((group, start, end))
+    return groups
+
+
 def split_pdf_by_ranges(pdf_bytes: bytes, range_str: str) -> list[tuple[str, bytes]]:
-    """
-    Splits PDF into multiple files based on comma-separated ranges, e.g., '1-2, 3, 4-5'.
-    """
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    total_pages = len(doc)
-    results: list[tuple[str, bytes]] = []
-
-    chunks = [c.strip() for c in range_str.split(",") if c.strip()]
-    for idx, chunk in enumerate(chunks, 1):
-        target_pages: list[int] = []
-        if "-" in chunk:
-            parts = chunk.split("-")
-            start = max(1, int(parts[0]))
-            end = min(total_pages, int(parts[1]))
-            target_pages = list(range(start, end + 1))
-        else:
-            p = int(chunk)
-            if 1 <= p <= total_pages:
-                target_pages = [p]
-
-        if target_pages:
-            sub_doc = fitz.open()
-            for p in target_pages:
-                sub_doc.insert_pdf(doc, from_page=p - 1, to_page=p - 1)
-            results.append((f"split_part_{idx}_pages_{chunk}.pdf", sub_doc.tobytes()))
-            sub_doc.close()
-
-    doc.close()
+    """Split a PDF into one file per comma-separated page or range."""
+    results = []
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        groups = _parse_split_groups(range_str, len(doc))
+        for idx, (group, start, end) in enumerate(groups, 1):
+            with fitz.open() as part:
+                part.insert_pdf(doc, from_page=start - 1, to_page=end - 1)
+                results.append((f"split_part_{idx}_pages_{group}.pdf", part.tobytes()))
     return results
 
 
